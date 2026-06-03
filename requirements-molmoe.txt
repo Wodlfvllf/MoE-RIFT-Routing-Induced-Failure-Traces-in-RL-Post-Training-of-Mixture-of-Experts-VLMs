@@ -1,0 +1,27 @@
+# MolmoE-1B-0924 GRPO environment (RTX 8000 / Turing, fp16).
+#
+# Create a DEDICATED env -- do not reuse the Qwen/Kimi envs:
+#   conda create -n molmoe python=3.10 -y
+#   conda activate molmoe
+#   pip install torch==2.5.1 torchvision==0.20.1 triton==3.1.0 \
+#       --index-url https://download.pytorch.org/whl/cu124
+#   pip install -r requirements-molmoe.txt
+#
+# CRITICAL: Molmo's remote code targets transformers 4.46.3. Newer transformers
+# break it -- this is the root cause of the dependency conflicts. Do NOT bump it.
+
+transformers==4.46.3
+tokenizers==0.20.3
+trl==0.15.2
+peft==0.13.2
+accelerate==1.1.1
+huggingface-hub==0.26.3
+datasets>=3.0,<3.2
+einops==0.8.0
+pillow==11.0.0
+numpy<2.0
+requests
+
+# Optional: exact math reward verification (use on Linux/WSL; noisy on Windows).
+# math_verify
+# latex2sympy2_extended
