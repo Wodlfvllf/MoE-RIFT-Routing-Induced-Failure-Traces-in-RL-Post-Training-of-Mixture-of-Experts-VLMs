@@ -1,0 +1,29 @@
+runtime:
+  validate_stack: true
+  require_cuda: true
+
+model:
+  model_name: deepseek-ai/deepseek-vl2-tiny
+  trust_remote_code: true
+  device_map: cuda:0
+  torch_dtype: bfloat16
+
+run:
+  output_dir: ./runs/verl_deepseek
+  seed: 42
+  check_only: true
+  smoke_text_forward: true
+  smoke_multimodal_forward: true
+
+training:
+  launcher: grpo_composer
+  grpo_composer_repo: ../grpo-composer
+  launcher_config: configs/base_grpo.yaml
+  dataset_preset: gsm8k
+  run_name: deepseek_vl2_verl_run
+  total_epochs: 1
+  n_gpus_per_node: 1
+  train_files: ""
+  val_files: ""
+  # Add custom hydra overrides here when needed.
+  extra_overrides: ""

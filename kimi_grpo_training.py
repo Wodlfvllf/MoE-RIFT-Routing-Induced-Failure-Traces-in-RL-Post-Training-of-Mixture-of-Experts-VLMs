@@ -10,6 +10,7 @@ kept separately in `grpo_training.py`.
 # ---------------------------------------------------------------------------
 import os
 import sys
+import math
 from pathlib import Path
 from xml.parsers.expat import model
 
@@ -17,8 +18,9 @@ from xml.parsers.expat import model
 # broken Windows state, block import-time CUDA DLL probing.
 sys.modules["bitsandbytes"] = None  # type: ignore[assignment]
 
-# Keep native Windows on one GPU by default so Trainer does not use DataParallel.
-os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("GRPO_CUDA_VISIBLE_DEVICES", "0")
+# Expose both local GPUs for single-process model parallelism. Do not use
+# DataParallel for Kimi-VL: its packed image tensors need example-level routing.
+os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("GRPO_CUDA_VISIBLE_DEVICES", "0,1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 
@@ -76,6 +78,7 @@ finally:
 
 from datasets import Dataset, load_dataset
 from peft import LoraConfig, TaskType, get_peft_model
+from PIL import Image
 from transformers import AutoModelForCausalLM, AutoProcessor
 
 try:
@@ -102,7 +105,10 @@ logging.getLogger("gradio_client").setLevel(logging.WARNING)
 class ModelConfig:
     model_name: str = "moonshotai/Kimi-VL-A3B-Instruct"
     trust_remote_code: bool = True
-    device_map: str = "cuda:0"
+    # Split whole model modules across visible GPUs. "balanced" is preferred
+    # over "auto" here because the model fits on one 48GB GPU, so "auto" may
+    # otherwise keep most modules on cuda:0 instead of model-parallelizing.
+    device_map: str = "balanced"
 
     # Core experiment knobs. Keep these in code so each run is explicit:
     # "lora" trains adapters only; "full" trains the loaded model weights.
@@ -127,6 +133,8 @@ class DatasetConfig:
     test_size: float = 0.2
     seed: int = 42
     columns_to_drop: Sequence[str] = ("problem", "original_question", "original_answer")
+    max_image_side: int = 768
+    max_image_pixels: int = 768 * 768
 
     system_prompt: str = (
         "A conversation between User and Assistant. The user asks a question, "
@@ -142,15 +150,15 @@ class DatasetConfig:
 class TrainingConfig:
     output_dir: str = "./trl_grpo_kimi_vl_outputs"
     learning_rate: float = 1e-5
-    # TRL 0.15.x requires per_device_train_batch_size * world_size to be
-    # divisible by num_generations. On one GPU, batch 4 + generations 4 is the
-    # smallest useful Kimi smoke setup.
-    per_device_train_batch_size: int = 4
+    # TRL requires the rollout generation batch to be divisible by
+    # num_generations. Gradient accumulation lets one-GPU Kimi runs generate a
+    # valid group while keeping per-step memory at batch 1.
+    per_device_train_batch_size: int = 8
     gradient_accumulation_steps: int = 1
     num_train_epochs: float = 1.0
     max_steps: int = -1
     max_completion_length: int = 512
-    # Rollouts per prompt. Must divide global_train_batch_size in TRL 0.15.x.
+    # Rollouts per prompt. Must divide the generation batch size.
     num_generations: int = 4
     logging_steps: int = 1
     save_steps: int = 50
@@ -186,18 +194,18 @@ class TrainingConfig:
         return self.global_train_batch_size * self.gradient_accumulation_steps
 
     def validate(self) -> None:
-        if self.global_train_batch_size % self.num_generations == 0:
+        if self.effective_batch_size % self.num_generations == 0:
             return
         valid = [
             value
-            for value in range(2, self.global_train_batch_size + 1)
-            if self.global_train_batch_size % value == 0
+            for value in range(2, self.effective_batch_size + 1)
+            if self.effective_batch_size % value == 0
         ]
         raise ValueError(
-            "TRL 0.15.x GRPO requires per_device_train_batch_size * world_size "
+            "TRL GRPO requires per_device_train_batch_size * world_size * gradient_accumulation_steps "
             "to be divisible by num_generations. Current values: "
-            f"{self.per_device_train_batch_size} * {self.world_size} "
-            f"= {self.global_train_batch_size}, num_generations={self.num_generations}. "
+            f"{self.per_device_train_batch_size} * {self.world_size} * {self.gradient_accumulation_steps} "
+            f"= {self.effective_batch_size}, num_generations={self.num_generations}. "
             f"Valid num_generations values: {valid}."
         )
 
@@ -623,18 +631,20 @@ class KimiVLLoader:
         return torch.float16
 
     def load(self):
+        device_map = self.config.device_map
         logger.info(
             "Loading Kimi VLM %s (dtype=%s, device_map=%s)",
             self.config.model_name,
             self.dtype,
-            self.config.device_map,
+            device_map,
         )
         model = AutoModelForCausalLM.from_pretrained(
             self.config.model_name,
             torch_dtype=self.dtype,
-            device_map=self.config.device_map,
+            device_map=device_map,
             trust_remote_code=self.config.trust_remote_code,
         )
+        self._log_device_map(model)
         self._set_moe_topk_method(model)
 
         processor = AutoProcessor.from_pretrained(
@@ -662,8 +672,41 @@ class KimiVLLoader:
                     setattr(processor, attr, getattr(tokenizer, attr))
 
         model = self._configure_finetuning(model)
+        self._mark_model_parallel(model)
         self._configure_moe_router(model)
         return model, processor
+
+    def _log_device_map(self, model) -> None:
+        device_map = getattr(model, "hf_device_map", None)
+        if not device_map:
+            return
+        counts = {}
+        for device in device_map.values():
+            key = str(device)
+            counts[key] = counts.get(key, 0) + 1
+        logger.info("Model-parallel device map module counts: %s", counts)
+
+    def _mark_model_parallel(self, model) -> None:
+        device_map = getattr(model, "hf_device_map", None)
+        if device_map is None and hasattr(model, "base_model"):
+            device_map = getattr(model.base_model, "hf_device_map", None)
+        if device_map is None:
+            return
+
+        setattr(model, "hf_device_map", device_map)
+        cuda_devices = set()
+        for device in device_map.values():
+            if isinstance(device, int):
+                cuda_devices.add(device)
+            elif isinstance(device, str):
+                if device.startswith("cuda:"):
+                    cuda_devices.add(int(device.split(":", 1)[1]))
+                elif device.isdigit():
+                    cuda_devices.add(int(device))
+        if len(cuda_devices) > 1:
+            model.is_parallelizable = True
+            model.model_parallel = True
+            logger.info("Marked model as model-parallel across CUDA devices: %s", sorted(cuda_devices))
 
     def _configure_finetuning(self, model):
         mode = self.config.finetune_mode.strip().lower()
@@ -782,7 +825,30 @@ class MultimodalDatasetBuilder:
                 ],
             },
         ]
-        return {"prompt": conversation, "image": example["image"]}
+        return {"prompt": conversation, "image": self._prepare_image(example["image"])}
+
+    def _prepare_image(self, image):
+        if image is None:
+            return image
+        if hasattr(image, "convert"):
+            image = image.convert("RGB")
+        if not hasattr(image, "size"):
+            return image
+
+        width, height = image.size
+        scale = 1.0
+        if self.config.max_image_side > 0:
+            scale = min(scale, self.config.max_image_side / max(width, height))
+        if self.config.max_image_pixels > 0 and width * height > self.config.max_image_pixels:
+            scale = min(scale, math.sqrt(self.config.max_image_pixels / (width * height)))
+        if scale >= 1.0:
+            return image
+
+        target_size = (max(1, int(width * scale)), max(1, int(height * scale)))
+        resized = image.copy()
+        resampling = getattr(Image, "Resampling", Image).LANCZOS
+        resized.thumbnail(target_size, resampling)
+        return resized
 
 
 class RewardFunctions:
@@ -1665,6 +1731,10 @@ def _apply_env_overrides(model_config: ModelConfig, dataset_config: DatasetConfi
         model_config.device_map = value
     if value := os.environ.get("GRPO_TRAIN_SPLIT"):
         dataset_config.train_split = value
+    if value := os.environ.get("GRPO_MAX_IMAGE_SIDE"):
+        dataset_config.max_image_side = int(value)
+    if value := os.environ.get("GRPO_MAX_IMAGE_PIXELS"):
+        dataset_config.max_image_pixels = int(value)
     if value := os.environ.get("GRPO_OUTPUT_DIR"):
         training_config.output_dir = value
     if value := os.environ.get("GRPO_REPORT_TO"):

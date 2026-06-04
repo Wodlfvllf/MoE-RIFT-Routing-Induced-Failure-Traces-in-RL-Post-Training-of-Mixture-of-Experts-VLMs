@@ -35,41 +35,6 @@ sys.modules["bitsandbytes"] = None  # type: ignore[assignment]
 os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("GRPO_CUDA_VISIBLE_DEVICES", "0")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-
-class WindowsCompat:
-    """Workarounds for Windows-specific native crashes / decoding issues."""
-
-    _original_read_text = Path.read_text
-
-    @classmethod
-    def preload_pyarrow(cls) -> None:
-        """Import pyarrow.dataset before CUDA PyTorch to avoid a DLL crash."""
-        try:
-            import pyarrow.dataset  # noqa: F401  (import side-effect required)
-        except Exception:
-            pass
-
-    @classmethod
-    def patch_path_read_text_utf8(cls) -> None:
-        """Default `Path.read_text` to UTF-8 so TRL templates load on Windows."""
-        if os.name != "nt":
-            return
-        original = cls._original_read_text
-
-        def _read_text_utf8(self, encoding=None, errors=None):
-            if encoding is None:
-                encoding = "utf-8"
-            return original(self, encoding=encoding, errors=errors)
-
-        Path.read_text = _read_text_utf8
-
-    @classmethod
-    def restore_path_read_text(cls) -> None:
-        Path.read_text = cls._original_read_text
-
-
-WindowsCompat.preload_pyarrow()
-
 # ---------------------------------------------------------------------------
 # Heavy imports.
 # ---------------------------------------------------------------------------
@@ -77,25 +42,34 @@ import copy
 import datetime
 import logging
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Sequence, Union
-
 import torch
-
-WindowsCompat.patch_path_read_text_utf8()
-try:
-    from trl import GRPOConfig, GRPOTrainer
-finally:
-    WindowsCompat.restore_path_read_text()
-
+from trl import GRPOConfig, GRPOTrainer
 from datasets import Dataset, load_dataset
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoProcessor, GenerationConfig, Trainer
 
 # TRL internals reused inside the overridden methods.
 from trl.data_utils import is_conversational
-from trl.extras.profiling import profiling_decorator
-from trl.trainer.utils import entropy_from_logits, pad, selective_log_softmax
+from trl.trainer.utils import pad, selective_log_softmax
+
+# `profiling_decorator` and `entropy_from_logits` are not present across all
+# pinned TRL versions (e.g. 0.15.2 lacks both). Provide safe fallbacks so the
+# script runs regardless of the exact TRL build.
+try:
+    from trl.extras.profiling import profiling_decorator
+except ImportError:  # TRL without the profiling helper
+    def profiling_decorator(func):
+        return func
+
+try:
+    from trl.trainer.utils import entropy_from_logits
+except ImportError:  # TRL without entropy_from_logits
+    def entropy_from_logits(logits):
+        logp = torch.nn.functional.log_softmax(logits, dim=-1)
+        return -(torch.exp(logp) * logp).sum(dim=-1)
 
 from accelerate.utils import gather_object
 
@@ -174,15 +148,43 @@ class TrainingConfig:
     # divisible by num_generations. Group-wise Molmo generation is slow, so the
     # smoke default is intentionally tiny.
     per_device_train_batch_size: int = 2
-    gradient_accumulation_steps: int = 4
+    # RIFT off-policy smoke default: accumulation MUST be 1 so theta updates
+    # between every reused micro-step (see TrainingConfig.validate / the gate).
+    gradient_accumulation_steps: int = 1
     num_train_epochs: float = 1.0
-    max_steps: int = 30  # smoke run; set -1 for full epochs
+    max_steps: int = 10  # smoke run; set -1 for full epochs
     max_prompt_length: Optional[int] = None  # Molmo expands image tokens; leave None
-    max_completion_length: int = 256
+    max_completion_length: int = 128
     num_generations: int = 2
     temperature: float = 1.0
     top_p: float = 1.0
     beta: float = 0.0  # KL coeff; 0.0 => no reference model (memory-friendly)
+
+    # --- Off-policy / clipping knobs (newer-TRL semantics) ----------------
+    # num_iterations (mu): number of gradient updates taken on the SAME
+    # generated batch. mu == 1 => on-policy (importance ratio identically 1).
+    # mu > 1 => theta drifts from theta_old across inner updates, so the ratio
+    # r = pi_theta / pi_theta_old != 1. This is the primary RIFT lever.
+    # Smoke default mu=2 to exercise the depth axis (off-policy replay).
+    num_iterations: int = 2
+    # steps_per_generation (G): number of optimizer steps that consume one
+    # generation batch (the "breadth" axis). None => 1 (breadth off). G>1 needs
+    # per_device_train_batch_size % num_generations == 0. Smoke default G=2 to
+    # exercise the breadth axis (each generation split into 2 slices).
+    steps_per_generation: Optional[int] = 2
+    # PPO clip bounds. epsilon is the low bound; epsilon_high (if None) mirrors
+    # epsilon for a symmetric clip. Asymmetric (DAPO-style) widens the high side.
+    epsilon: float = 0.2
+    epsilon_high: Optional[float] = None
+    # "token" => per-token importance ratio (GRPO). "sequence" => geometric-mean
+    # sequence ratio (GSPO).
+    importance_sampling_level: str = "token"
+    # Group-relative advantage scaling: divide centred rewards by the per-group
+    # std. True keeps the original GRPO behaviour.
+    scale_rewards: bool = True
+    # Optional two-sided upper clamp on coef_1 (TRL "delta"). None disables it.
+    delta: Optional[float] = None
+
     logging_steps: int = 1
     save_steps: int = 50
     max_grad_norm: float = 1.0
@@ -195,7 +197,9 @@ class TrainingConfig:
 
     dataloader_num_workers: int = 0
     dataloader_pin_memory: bool = False
-    gradient_checkpointing: bool = True
+    # MolmoForCausalLM does not implement HF gradient checkpointing, so leave
+    # this off (enabling it raises "does not support gradient checkpointing").
+    gradient_checkpointing: bool = False
 
     @property
     def world_size(self) -> int:
@@ -216,6 +220,44 @@ class TrainingConfig:
                 "GRPO requires per_device_train_batch_size * world_size to be "
                 f"divisible by num_generations. Got {self.global_train_batch_size} "
                 f"and num_generations={self.num_generations}. Valid: {valid}."
+            )
+        if self.num_iterations < 1:
+            raise ValueError("num_iterations (mu) must be >= 1.")
+        # Effective steps_per_generation (G): None falls back to 1 (the on-policy
+        # / mu-only path). G is the "breadth" axis -- one generation batch is
+        # split across G optimizer steps.
+        g = self.steps_per_generation if self.steps_per_generation is not None else 1
+        if g < 1:
+            raise ValueError("steps_per_generation (G) must be >= 1.")
+        if g > 1:
+            # Each generation pulls per_device_batch * G prompt-rows and splits
+            # them into G slices of per_device_batch rows. For every slice to
+            # contain whole reward groups, per_device_batch must be a multiple
+            # of num_generations.
+            if self.per_device_train_batch_size % self.num_generations != 0:
+                raise ValueError(
+                    "With steps_per_generation > 1, per_device_train_batch_size "
+                    f"({self.per_device_train_batch_size}) must be divisible by "
+                    f"num_generations ({self.num_generations}) so each generation "
+                    "slice holds whole groups."
+                )
+        # mu and G reuse only become genuinely off-policy across real optimizer
+        # steps. With accumulation > 1 the reused micro-batches share a frozen
+        # theta, weakening the importance-ratio signal.
+        if (self.num_iterations > 1 or g > 1) and self.gradient_accumulation_steps != 1:
+            logger.warning(
+                "num_iterations=%d, steps_per_generation=%d with "
+                "gradient_accumulation_steps=%d: for a clean off-policy (RIFT) "
+                "signal set gradient_accumulation_steps=1 so each reused slice is "
+                "a real parameter update.",
+                self.num_iterations,
+                g,
+                self.gradient_accumulation_steps,
+            )
+        if self.importance_sampling_level not in ("token", "sequence"):
+            raise ValueError(
+                "importance_sampling_level must be 'token' or 'sequence', got "
+                f"{self.importance_sampling_level!r}."
             )
 
     def build_run_name(self) -> str:
@@ -300,10 +342,12 @@ class MolmoLoader:
             bias=self.config.lora_bias,
             task_type="CAUSAL_LM",
         )
-        # Required so gradients flow to LoRA adapters when gradient
-        # checkpointing is enabled on a frozen base model.
-        if hasattr(model, "enable_input_require_grads"):
-            model.enable_input_require_grads()
+        # NOTE: deliberately do NOT call model.enable_input_require_grads() here.
+        # That hook forces the (frozen) embedding output to require grad, turning
+        # it into a leaf tensor. Molmo's forward then merges image features with
+        # an in-place `x[...] += image_features`, which raises "a leaf Variable
+        # that requires grad is being used in an in-place operation". The hook is
+        # only needed for gradient checkpointing, which is disabled for Molmo.
         model = get_peft_model(model, lora_config)
         model.print_trainable_parameters()
         return model
@@ -524,19 +568,189 @@ class MolmoGRPOTrainer(GRPOTrainer):
             **kwargs,
         )
         self._tok = getattr(processing_class, "tokenizer", processing_class)
-        if self.eos_token_id is None:
+        # Older TRL (0.15.2) doesn't set eos/pad token ids on the trainer; use
+        # getattr so a missing attribute falls back to the tokenizer's value.
+        if getattr(self, "eos_token_id", None) is None:
             self.eos_token_id = getattr(self._tok, "eos_token_id", None)
-        if self.pad_token_id is None:
+        if getattr(self, "pad_token_id", None) is None:
             self.pad_token_id = getattr(self._tok, "pad_token_id", self.eos_token_id)
+
+        # --- TRL version-compat shim -------------------------------------
+        # This trainer's overrides were written against a newer TRL whose
+        # GRPOTrainer/GRPOConfig expose generation + clipping attributes that
+        # older releases (e.g. 0.15.2) do not. Backfill them only when absent
+        # so newer TRL versions keep their own values.
+        if not hasattr(self, "temperature"):
+            self.temperature = getattr(args, "temperature", 1.0)
+        if not hasattr(self, "top_p"):
+            self.top_p = getattr(args, "top_p", 1.0)
+        if not hasattr(self, "top_k"):
+            self.top_k = getattr(args, "top_k", None)
+        if not hasattr(self, "min_p"):
+            self.min_p = getattr(args, "min_p", None)
+        if not hasattr(self, "repetition_penalty"):
+            self.repetition_penalty = getattr(args, "repetition_penalty", 1.0)
+
+        # --- Off-policy / clipping config (authoritative from args) --------
+        # These mirror newer TRL's GRPOTrainer.__init__. We read them straight
+        # from args (the pipeline attaches them) so the knobs actually take
+        # effect on 0.15.2 instead of silently defaulting.
+        self.num_iterations = getattr(args, "num_iterations", 1)  # mu
+        self.scale_rewards = getattr(args, "scale_rewards", True)
+        _eps = getattr(args, "epsilon", 0.2)
+        self.epsilon_low = _eps
+        _eps_high = getattr(args, "epsilon_high", None)
+        self.epsilon_high = _eps_high if _eps_high is not None else _eps
+        self.importance_sampling_level = getattr(
+            args, "importance_sampling_level", "token"
+        )
+        self.delta = getattr(args, "delta", None)
+        # steps_per_generation (G): None/absent => 1 (mu-only path). We default
+        # to 1 rather than gradient_accumulation_steps so the breadth axis stays
+        # OFF unless explicitly requested -- keeps the mu experiments clean.
+        _g = getattr(args, "steps_per_generation", None)
+        args.steps_per_generation = int(_g) if _g else 1
+
+        # Off-policy buffer state. _step advances once per micro-step (see the
+        # training_step override). The gate in _prepare_inputs uses _step to
+        # decide whether to generate fresh rollouts or replay the buffer.
+        self._step = 0
+        self._buffered_inputs = None
+
+        # Helpers the (newer-TRL-style) overrides expect but 0.15.2 lacks.
+        if not hasattr(self, "reward_func_names"):
+            self.reward_func_names = [
+                getattr(f, "__name__", f.__class__.__name__) for f in self.reward_funcs
+            ]
+        if not hasattr(self, "_logs"):
+            self._logs = defaultdict(list)
+
+    # -- TRL 0.15.x entrypoint bridges ---------------------------------------
+    # transformers' training_step calls self._prepare_inputs(inputs) then
+    # self.compute_loss(model, inputs). In 0.15.2 the GRPO generation+scoring
+    # lives in _prepare_inputs and the loss in compute_loss. This trainer's
+    # overrides target a newer TRL that names them _generate_and_score_completions
+    # and _compute_loss, so bridge the old entrypoints to the new methods.
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        # 0.15.2's training_step does not maintain the generation-reuse counter,
+        # so advance it here. transformers calls training_step once per
+        # micro-step (i.e. once per gradient-accumulation sub-batch), which is
+        # exactly the cadence the _prepare_inputs gate expects.
+        try:
+            out = super().training_step(model, inputs, num_items_in_batch)
+        except TypeError:
+            # Older transformers signatures omit num_items_in_batch.
+            out = super().training_step(model, inputs)
+        self._step += 1
+        return out
+
+    def get_train_dataloader(self):
+        # Breadth axis (steps_per_generation = G): make each dataloader pull
+        # yield per_device_batch * G prompt-rows. _prepare_inputs generates once
+        # over the whole big batch, splits the scored result into G slices, and
+        # returns one slice per optimizer step. transformers reads
+        # self._train_batch_size here (set just before this call in the training
+        # loop), so scaling it is the supported hook. Idempotent via the base
+        # cache so repeated calls don't compound the factor.
+        g = int(getattr(self.args, "steps_per_generation", 1) or 1)
+        if g > 1:
+            base = getattr(self, "_base_train_batch_size", None)
+            if base is None:
+                base = self._train_batch_size
+                self._base_train_batch_size = base
+            self._train_batch_size = base * g
+        return super().get_train_dataloader()
+
+    def _split_scored_batch(self, scored: dict, n: int) -> List[dict]:
+        """Split a scored generation batch into n slices along the batch dim.
+
+        Every tensor in `scored` -- ids, masks, advantages, old/ref logps, AND
+        the Molmo image tensors (images, image_input_idx, image_masks) -- is
+        sliced identically so each slice is a self-contained training batch.
+        Non-tensor values are shared by reference.
+        """
+        if n == 1:
+            return [scored]
+        total = scored["prompt_ids"].size(0)
+        if total % n != 0:
+            raise ValueError(
+                f"generation batch of {total} rows is not divisible by "
+                f"steps_per_generation={n}."
+            )
+        chunk = total // n
+        parts: List[dict] = []
+        for i in range(n):
+            sl = slice(i * chunk, (i + 1) * chunk)
+            parts.append(
+                {k: (v[sl] if torch.is_tensor(v) else v) for k, v in scored.items()}
+            )
+        return parts
+
+    def _prepare_inputs(self, inputs):
+        # Generate-vs-reuse gate with BOTH off-policy knobs (newer-TRL semantics).
+        #
+        #   G  = steps_per_generation (breadth): one generation batch is split
+        #        into G slices, one optimizer step per slice. All G slices are
+        #        scored under the SAME theta_old, so slices 1..G-1 are already
+        #        off-policy (theta moved after slice 0's step).
+        #   mu = num_iterations (depth): the whole generation batch is reused mu
+        #        times, so each slice is trained mu times under a drifting theta.
+        #
+        #   generate_every = G * mu   (in micro-step units)
+        #
+        # On a generation step we score the big batch (G groups, delivered by the
+        # G-scaled dataloader) and split it into G buffered slices. Every step
+        # returns buffer[_step % G]; across G*mu steps each slice is served mu
+        # times. With G == 1 and mu == 1 this reduces to pure on-policy
+        # (regenerate every step, r == 1).
+        #
+        # IMPORTANT: theta only updates after optimizer.step(), once per
+        # gradient_accumulation_steps. Run RIFT experiments with
+        # gradient_accumulation_steps == 1 (see TrainingConfig.validate()).
+        g = int(self.args.steps_per_generation)
+        generate_every = g * self.num_iterations
+        if self._step % generate_every == 0 or self._buffered_inputs is None:
+            scored = self._generate_and_score_completions(inputs)
+            self._buffered_inputs = self._split_scored_batch(scored, g)
+        return self._buffered_inputs[self._step % g]
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        if return_outputs:
+            raise ValueError("MolmoGRPOTrainer does not support returning outputs")
+        return self._compute_loss(model, inputs)
+
+    def _calculate_rewards(self, inputs, prompts, completions, completion_ids_list):
+        """Mirror TRL's per-function reward computation for plain-callable reward
+        funcs (no reward-model nn.Modules here). Returns gathered rewards of
+        shape (N_total, n_reward_funcs)."""
+        device = self.accelerator.device
+        rewards_per_func = torch.zeros(len(prompts), len(self.reward_funcs), device=device)
+        extra_keys = [k for k in inputs[0] if k not in ("prompt", "completion")]
+        reward_kwargs = {k: [ex[k] for ex in inputs] for k in extra_keys}
+        for i, reward_func in enumerate(self.reward_funcs):
+            out = reward_func(prompts=prompts, completions=completions, **reward_kwargs)
+            rewards_per_func[:, i] = torch.tensor(out, dtype=torch.float32, device=device)
+        return self.accelerator.gather(rewards_per_func)
 
     # -- processing helpers --------------------------------------------------
     def _process_one(self, prompt_text: str, image) -> dict:
         """Run Molmo's single-example processor and move tensors to device."""
         images = [image] if image is not None else None
         out = self.processing_class.process(text=prompt_text, images=images)
-        # out tensors are unbatched (no leading batch dim).
+        # out tensors are unbatched (no leading batch dim). The processor emits
+        # float32 image tensors, but the model runs in fp16 on Turing, so cast
+        # floating-point tensors to the model's dtype to avoid mat1/mat2 dtype
+        # mismatches in the vision backbone. Integer tensors (ids/indices/masks)
+        # keep their dtype.
         device = self.accelerator.device
-        return {k: v.to(device) for k, v in out.items()}
+        model_dtype = next(self.model.parameters()).dtype
+        moved = {}
+        for k, v in out.items():
+            v = v.to(device)
+            if torch.is_floating_point(v):
+                v = v.to(model_dtype)
+            moved[k] = v
+        return moved
 
     def _generate_for_prompt(self, processed: dict) -> torch.Tensor:
         """Generate a single sampled completion for one processed example.
@@ -672,8 +886,18 @@ class MolmoGRPOTrainer(GRPOTrainer):
 
         # 5) old / reference log-probs (mirrors TRL semantics).
         with torch.no_grad():
-            generate_every = self.args.steps_per_generation * self.num_iterations
-            if self.args.gradient_accumulation_steps % generate_every != 0:
+            # Snapshot pi_theta_old at generation time whenever this batch will be
+            # reused, i.e. whenever G * mu > 1. Reuse happens for two reasons:
+            #   - G > 1: slices 1..G-1 are consumed on later optimizer steps, by
+            #     which point theta has moved (so they are off-policy even at mu=1);
+            #   - mu > 1: the whole batch is replayed mu times.
+            # On the replay/later-slice steps the freshly computed per_token_logps
+            # differ from this snapshot, so r = exp(logp - old_logp) != 1. When
+            # G == 1 and mu == 1 we regenerate every step (pure on-policy) and
+            # old_logps is redundant (the loss falls back to a detached copy,
+            # giving r == 1).
+            reuse = self.args.steps_per_generation * self.num_iterations > 1
+            if reuse:
                 old_per_token_logps, _ = self._get_per_token_logps_and_entropies(
                     self.model, prompt_completion_ids, attention_mask,
                     logits_to_keep, batch_size, image_batch=image_batch,
@@ -721,12 +945,12 @@ class MolmoGRPOTrainer(GRPOTrainer):
 
         # 7) Metrics + text logs (kept minimal vs. the Kimi version).
         agg_lengths = self.accelerator.gather(completion_lengths)
-        self._metrics[mode]["completions/mean_length"].append(agg_lengths.float().mean().item())
+        self._metrics["completions/mean_length"].append(agg_lengths.float().mean().item())
         for i, name in enumerate(self.reward_func_names):
-            self._metrics[mode][f"rewards/{name}/mean"].append(
+            self._metrics[f"rewards/{name}/mean"].append(
                 torch.nanmean(rewards_per_func[:, i]).item()
             )
-        self._metrics[mode]["reward"].append(mean_grouped.mean().item())
+        self._metrics["reward"].append(mean_grouped.mean().item())
         self._logs["prompt"].extend(gather_object(prompts))
         self._logs["completion"].extend(gather_object(completions_text))
 
@@ -775,6 +999,13 @@ class MolmoGRPOTrainer(GRPOTrainer):
             logits = model(**model_inputs).logits  # (b, L, V)
             logits = logits[:, :-1, :]
             logits = logits[:, -logits_to_keep:, :]
+            # Upcast to fp32 BEFORE temperature scaling and the log-softmax.
+            # MolmoE runs in fp16 on Turing; a log-softmax/entropy over the large
+            # vocab in fp16 overflows to inf/nan, which propagates into the loss
+            # and shows up as grad_norm == nan (the AMP scaler then skips the
+            # step, so nothing actually learns). The fp32 cast is cheap because
+            # only the last `logits_to_keep` positions are kept.
+            logits = logits.float()
             logits = logits / self.temperature
 
             completion_ids = input_ids[start:end, -logits_to_keep:]
@@ -786,17 +1017,6 @@ class MolmoGRPOTrainer(GRPOTrainer):
 
         logps = torch.cat(all_logps, dim=0)
         entropies = torch.cat(all_entropies, dim=0) if compute_entropy else None
-
-        # RIFT instrumentation: dump (logp, entropy) to analyse importance-ratio
-        # spikes at high-entropy tokens.
-        if compute_entropy and entropies is not None:
-            file_exists = os.path.exists("./logs.csv")
-            with open("./logs.csv", "a", encoding="utf-8") as f:
-                if not file_exists:
-                    f.write("logp,entropy\n")
-                for lp, ent in zip(logps.reshape(-1).tolist(), entropies.reshape(-1).tolist()):
-                    f.write(f"{lp},{ent}\n")
-
         return logps, entropies
 
     def _compute_loss(self, model, inputs):
@@ -826,18 +1046,91 @@ class MolmoGRPOTrainer(GRPOTrainer):
             )
 
         advantages = inputs["advantages"]
+        # old_logps is the frozen pi_theta_old snapshot taken at generation time
+        # (present only when mu > 1). When absent we fall back to a detached copy
+        # of the current logps, which makes log_ratio == 0 and r == 1 exactly
+        # (pure on-policy). advantages is (B,); broadcast to (B, T).
         old_logps = inputs.get("old_per_token_logps")
         old_logps = per_token_logps.detach() if old_logps is None else old_logps
-        coef_1 = torch.exp(per_token_logps - old_logps)
+        adv = advantages.unsqueeze(1)
+
+        # Importance weights. log_ratio is per-token; for "sequence" (GSPO) we
+        # average it over the (masked) completion to get one geometric-mean ratio
+        # per sequence, then broadcast back to token shape.
+        log_ratio = per_token_logps - old_logps
+        if self.importance_sampling_level == "token":
+            log_iw = log_ratio
+        else:  # "sequence"
+            seq_lengths = completion_mask.sum(dim=1).clamp_min(1.0)
+            log_iw = (log_ratio * completion_mask).sum(dim=1) / seq_lengths
+            log_iw = log_iw.unsqueeze(1)  # (B, 1) -> broadcasts over tokens
+
+        coef_1 = torch.exp(log_iw)
+        if self.delta is not None:
+            # Two-sided GRPO: cap the unclipped ratio from above so a single
+            # exploding token cannot dominate the surrogate objective.
+            coef_1 = torch.clamp(coef_1, max=self.delta)
         coef_2 = torch.clamp(coef_1, 1 - self.epsilon_low, 1 + self.epsilon_high)
-        per_token_loss1 = coef_1 * advantages.unsqueeze(1)
-        per_token_loss2 = coef_2 * advantages.unsqueeze(1)
+        per_token_loss1 = coef_1 * adv
+        per_token_loss2 = coef_2 * adv
         per_token_loss = -torch.min(per_token_loss1, per_token_loss2)
         if self.beta != 0.0:
             per_token_loss = per_token_loss + self.beta * per_token_kl
 
         loss = (per_token_loss * completion_mask).sum() / completion_mask.sum().clamp_min(1.0)
+
+        # --- clip + importance-ratio diagnostics (RIFT signal) --------------
+        # coef_1 is the unclipped per-token (or per-sequence) ratio. A token is
+        # "low clipped" when the ratio dipped below 1-eps_low while its advantage
+        # is negative, "high clipped" when it rose above 1+eps_high with positive
+        # advantage. These are the surrogate-objective saturation regions.
+        with torch.no_grad():
+            mask = completion_mask.bool()
+            denom = completion_mask.sum().clamp_min(1.0)
+            full_ratio = torch.exp(log_ratio)  # always per-token for logging
+            is_low = (coef_1 < 1 - self.epsilon_low) & (adv < 0)
+            is_high = (coef_1 > 1 + self.epsilon_high) & (adv > 0)
+            self._metrics["clip_ratio/low_mean"].append(
+                ((is_low & mask).sum() / denom).item()
+            )
+            self._metrics["clip_ratio/high_mean"].append(
+                ((is_high & mask).sum() / denom).item()
+            )
+            self._metrics["clip_ratio/region_mean"].append(
+                (((is_low | is_high) & mask).sum() / denom).item()
+            )
+            if mask.any():
+                masked_ratio = full_ratio[mask]
+                self._metrics["importance_ratio/mean"].append(masked_ratio.mean().item())
+                self._metrics["importance_ratio/max"].append(masked_ratio.max().item())
+                self._metrics["importance_ratio/abs_dev_mean"].append(
+                    (masked_ratio - 1.0).abs().mean().item()
+                )
+            self._log_rift_tokens(full_ratio, entropies, advantages, completion_mask)
+
         return loss
+
+    def _log_rift_tokens(self, ratio, entropies, advantages, completion_mask):
+        """Append per-token (ratio, entropy, advantage) rows for completion
+        tokens to ./logs.csv. This is the raw substrate for the RIFT figures
+        (entropy vs |r-1|, clip-rate vs entropy decile). One file open per call
+        keeps it cheap relative to the Molmo forward."""
+        if entropies is None:
+            return
+        mask = completion_mask.bool()
+        if not mask.any():
+            return
+        adv_tok = advantages.unsqueeze(1).expand_as(ratio)
+        r = ratio[mask].reshape(-1).tolist()
+        ent = entropies[mask].reshape(-1).tolist()
+        a = adv_tok[mask].reshape(-1).tolist()
+        file_exists = os.path.exists("./logs.csv")
+        with open("./logs.csv", "a", encoding="utf-8") as f:
+            if not file_exists:
+                f.write("step,ratio,entropy,advantage\n")
+            step = self._step
+            for ri, ei, ai in zip(r, ent, a):
+                f.write(f"{step},{ri},{ei},{ai}\n")
 
 
 # ---------------------------------------------------------------------------
@@ -882,7 +1175,6 @@ class MolmoGRPOPipeline:
             max_prompt_length=tc.max_prompt_length,
             num_generations=tc.num_generations,
             temperature=tc.temperature,
-            top_p=tc.top_p,
             beta=tc.beta,
             logging_steps=tc.logging_steps,
             save_steps=tc.save_steps,
@@ -896,6 +1188,20 @@ class MolmoGRPOPipeline:
             dataloader_num_workers=tc.dataloader_num_workers,
             dataloader_pin_memory=tc.dataloader_pin_memory,
         )
+
+        # Attach newer-TRL knobs directly onto args. We do this post-construction
+        # because GRPOConfig 0.15.2 rejects these as constructor kwargs. The
+        # trainer reads them via getattr, so this works on old and new TRL alike.
+        grpo_config.num_iterations = tc.num_iterations
+        grpo_config.steps_per_generation = (
+            tc.steps_per_generation if tc.steps_per_generation is not None else 1
+        )
+        grpo_config.epsilon = tc.epsilon
+        grpo_config.epsilon_high = tc.epsilon_high
+        grpo_config.importance_sampling_level = tc.importance_sampling_level
+        grpo_config.scale_rewards = tc.scale_rewards
+        grpo_config.delta = tc.delta
+        grpo_config.top_p = tc.top_p
 
         trainer = MolmoGRPOTrainer(
             model=model,

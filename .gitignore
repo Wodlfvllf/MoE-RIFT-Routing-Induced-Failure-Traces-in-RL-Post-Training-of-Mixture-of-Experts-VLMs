@@ -1,0 +1,21 @@
+# Generated RIFT / training logs (can be hundreds of MB)
+router_usage.csv
+logs.csv
+*.csv
+
+# Training outputs / checkpoints
+trl_grpo_molmoe_outputs/
+outputs/
+checkpoints/
+*.safetensors
+*.bin
+
+# Local reference copy of remote model code (pulled from HF cache)
+_modeling_molmoe_reference.py
+
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
