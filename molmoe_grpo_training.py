@@ -28,16 +28,21 @@ import os
 import sys
 from pathlib import Path
 
-# No 4-bit/8-bit here. Block bitsandbytes import-time CUDA DLL probing on Windows.
-sys.modules["bitsandbytes"] = None  # type: ignore[assignment]
-
-# Keep native Windows on one GPU so Trainer does not spin up DataParallel.
-os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("GRPO_CUDA_VISIBLE_DEVICES", "0")
+# No 4-bit/8-bit here. Block bitsandbytes import-time CUDA DLL probing on
+# Windows only. On Linux (e.g. Modal/A100) stubbing it to None breaks peft/trl
+# availability checks, so leave the real package import path intact there.
+if os.name == "nt":
+    sys.modules["bitsandbytes"] = None  # type: ignore[assignment]
+    # Keep native Windows on one GPU so Trainer does not spin up DataParallel.
+    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("GRPO_CUDA_VISIBLE_DEVICES", "0")
+elif "GRPO_CUDA_VISIBLE_DEVICES" in os.environ:
+    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["GRPO_CUDA_VISIBLE_DEVICES"]
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 # ---------------------------------------------------------------------------
 # Heavy imports.
 # ---------------------------------------------------------------------------
+import contextlib
 import copy
 import datetime
 import logging
@@ -97,11 +102,26 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 # ---------------------------------------------------------------------------
 @dataclass
 class ModelConfig:
+    """Everything about *which* model to load and *how* to fine-tune it.
+
+    Covers the checkpoint id, the numeric precision / attention kernel (which
+    depend on the GPU generation), the fine-tuning mode (LoRA vs full), and the
+    three RIFT instrumentation switches (`train_router`, `instrument_router`,
+    `track_route_churn`). Defaults are tuned for MolmoE-1B on a single GPU.
+    """
+
     model_name: str = "allenai/MolmoE-1B-0924"
     trust_remote_code: bool = True
     device_map: str = "cuda:0"
-    # Turing (sm_75) has no native bf16 and no flash-attn2.
+    # Turing (sm_75): no native bf16, no flash-attn2 => keep "eager".
+    # Ampere+ (A100 sm_80): "sdpa" / "flash_attention_2" are faster. The loader
+    # falls back to "eager" automatically if Molmo's remote code rejects the
+    # requested implementation.
     attn_implementation: str = "eager"
+    # Prefer bf16 on hardware that supports it (A100). Turing falls back to
+    # fp16. bf16 also avoids the fp16 log-softmax overflow worked around in
+    # _get_per_token_logps_and_entropies.
+    prefer_bf16: bool = True
 
     # "lora" trains adapters only; "full" trains all loaded weights.
     finetune_mode: str = "lora"
@@ -120,10 +140,19 @@ class ModelConfig:
     router_keywords: Sequence[str] = ("mlp.gate", "router", "gate")
     # Log per-step expert selection histograms from the routers.
     instrument_router: bool = True
+    # Track per-token top-k route CHURN between theta_old (generation) and theta
+    # (update). This is the core RIFT measurement; adds one extra forward per
+    # update step when a batch is reused (mu>1 or G>1). Set False to disable.
+    track_route_churn: bool = True
 
 
 @dataclass
 class DatasetConfig:
+    """Which HF dataset to train on and which columns hold the image, the
+    question and the gold answer. `system_prompt` is prepended to every
+    question to force the <think>/<answer> output format the reward checks.
+    """
+
     dataset_name: str = "lmms-lab/multimodal-open-r1-8k-verified"
     train_split: str = "train[:5%]"
     test_size: float = 0.2
@@ -142,6 +171,18 @@ class DatasetConfig:
 
 @dataclass
 class TrainingConfig:
+    """All GRPO/RL hyper-parameters.
+
+    The two axes that make this an *off-policy* (RIFT) experiment are
+    `num_iterations` (mu = how many gradient updates reuse one batch -- the
+    DEPTH axis) and `steps_per_generation` (G = how many optimizer steps a
+    single generation is split across -- the BREADTH axis). The PPO clip bounds
+    (`epsilon`, `epsilon_high`, `delta`) and `importance_sampling_level`
+    (token=GRPO vs sequence=GSPO) control how the importance ratio is clipped.
+    `validate()` enforces the divisibility / accumulation rules these knobs
+    require.
+    """
+
     output_dir: str = "./trl_grpo_molmoe_outputs"
     learning_rate: float = 1e-6
     # TRL 0.15.x requires per_device_train_batch_size * world_size to be
@@ -269,12 +310,41 @@ class TrainingConfig:
 # Model + processor loading.
 # ---------------------------------------------------------------------------
 class MolmoLoader:
+    """Loads the MolmoE model + processor and prepares them for GRPO.
+
+    Responsibilities: pick the right dtype for the GPU, load with the requested
+    attention kernel (falling back to "eager" if Molmo's remote code rejects it),
+    mirror tokenizer attributes onto the processor (TRL expects them there),
+    wrap the model in LoRA (or unfreeze everything for full fine-tuning), and
+    freeze/unfreeze the MoE routers per `train_router`.
+    """
+
     def __init__(self, config: ModelConfig, use_cuda: bool) -> None:
         self.config = config
         self.use_cuda = use_cuda
-        self.dtype = torch.float16 if use_cuda else torch.float32
+        self.dtype = self._pick_dtype(use_cuda, config.prefer_bf16)
+
+    @staticmethod
+    def _pick_dtype(use_cuda: bool, prefer_bf16: bool) -> torch.dtype:
+        """Choose the compute dtype: fp32 on CPU, bf16 on Ampere+ (sm_80) when
+        requested, else fp16. bf16 is preferred because it avoids the fp16
+        log-softmax overflow handled in _get_per_token_logps_and_entropies."""
+        if not use_cuda:
+            return torch.float32
+        major, _minor = torch.cuda.get_device_capability(0)
+        # Ampere (sm_80) and newer have native bf16; Turing (sm_75) does not.
+        if prefer_bf16 and major >= 8 and torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+        return torch.float16
 
     def load(self):
+        """Load the model + processor and return them ready for training.
+
+        Tries the configured attention implementation first; if Molmo's remote
+        code rejects it (e.g. flash-attn2 on Turing) it retries once with
+        "eager". Then mirrors tokenizer ids onto the processor, applies LoRA/full
+        fine-tuning, and configures the routers. Returns (model, processor).
+        """
         logger.info(
             "Loading MolmoE %s (dtype=%s, attn=%s, device_map=%s)",
             self.config.model_name,
@@ -282,13 +352,29 @@ class MolmoLoader:
             self.config.attn_implementation,
             self.config.device_map,
         )
-        model = AutoModelForCausalLM.from_pretrained(
-            self.config.model_name,
-            torch_dtype=self.dtype,
-            device_map=self.config.device_map,
-            trust_remote_code=self.config.trust_remote_code,
-            attn_implementation=self.config.attn_implementation,
-        )
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                self.config.model_name,
+                torch_dtype=self.dtype,
+                device_map=self.config.device_map,
+                trust_remote_code=self.config.trust_remote_code,
+                attn_implementation=self.config.attn_implementation,
+            )
+        except (ValueError, ImportError, RuntimeError) as exc:
+            if self.config.attn_implementation == "eager":
+                raise
+            logger.warning(
+                "attn_implementation=%s failed (%s); retrying with 'eager'.",
+                self.config.attn_implementation,
+                exc,
+            )
+            model = AutoModelForCausalLM.from_pretrained(
+                self.config.model_name,
+                torch_dtype=self.dtype,
+                device_map=self.config.device_map,
+                trust_remote_code=self.config.trust_remote_code,
+                attn_implementation="eager",
+            )
         processor = AutoProcessor.from_pretrained(
             self.config.model_name,
             trust_remote_code=self.config.trust_remote_code,
@@ -322,6 +408,8 @@ class MolmoLoader:
         setattr(processor, "padding_side", "left")
 
     def _configure_finetuning(self, model):
+        """Dispatch on `finetune_mode`: wrap in LoRA adapters ("lora") or unfreeze
+        every parameter ("full")."""
         mode = self.config.finetune_mode.strip().lower()
         if mode == "lora":
             return self._apply_lora(model)
@@ -377,6 +465,9 @@ class MolmoLoader:
         )
 
     def _configure_router(self, model) -> None:
+        """Freeze or unfreeze the MoE gate/router parameters based on
+        `train_router`. The stable RIFT baseline keeps routers frozen; the
+        collapse-induction ablation trains them so routing can drift."""
         keywords = tuple(self.config.router_keywords)
         frozen, trainable = 0, 0
         for name, param in model.named_parameters():
@@ -408,6 +499,9 @@ class MultimodalDatasetBuilder:
         self.config = config
 
     def build(self) -> Dataset:
+        """Load the raw HF dataset and remap each row to {prompt, image,
+        solution}. Images are forced to RGB so Molmo's vision tower accepts
+        them; unused columns are dropped."""
         raw = load_dataset(self.config.dataset_name, split=self.config.train_split)
         cfg = self.config
 
@@ -433,6 +527,16 @@ class MultimodalDatasetBuilder:
 # Reward functions.
 # ---------------------------------------------------------------------------
 class RewardFunctions:
+    """Verifiable, rule-based rewards (no learned reward model).
+
+    `format_reward` checks the completion matches the
+    <think>...</think><answer>...</answer> template; `accuracy_reward` pulls the
+    text inside <answer> and compares it to the gold solution (math_verify when
+    available, otherwise a normalised string match). Each returns a list of
+    0/1 floats, one per completion -- exactly the signature TRL's GRPOTrainer
+    expects from a reward function.
+    """
+
     _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
     _FORMAT_RE = re.compile(
         r"^\s*<think>.*?</think>\s*<answer>.*?</answer>\s*$", re.DOTALL
@@ -440,11 +544,13 @@ class RewardFunctions:
 
     @classmethod
     def format_reward(cls, completions, **kwargs) -> List[float]:
+        """1.0 if the completion follows the think/answer template, else 0.0."""
         texts = cls._as_text(completions)
         return [1.0 if cls._FORMAT_RE.match(t) else 0.0 for t in texts]
 
     @classmethod
     def accuracy_reward(cls, completions, solution=None, **kwargs) -> List[float]:
+        """1.0 when the extracted <answer> matches the gold `solution`, else 0.0."""
         texts = cls._as_text(completions)
         golds = solution if solution is not None else [None] * len(texts)
         rewards = []
@@ -455,6 +561,8 @@ class RewardFunctions:
 
     @classmethod
     def _as_text(cls, completions) -> List[str]:
+        """Coerce completions into plain strings. Handles both raw strings and
+        the conversational [{role, content}] list format TRL sometimes uses."""
         out = []
         for c in completions:
             if isinstance(c, str):
@@ -467,11 +575,15 @@ class RewardFunctions:
 
     @classmethod
     def _extract_answer(cls, text: str) -> str:
+        """Return the text inside the last <answer>...</answer>, or the whole
+        string if no answer tag is present."""
         m = cls._ANSWER_RE.search(text or "")
         return (m.group(1) if m else text or "").strip()
 
     @classmethod
     def _is_correct(cls, pred: str, gold) -> bool:
+        """True if `pred` equals `gold`. Tries symbolic math_verify first (when
+        enabled), then falls back to a normalised string comparison."""
         if gold is None:
             return False
         gold = str(gold)
@@ -487,6 +599,8 @@ class RewardFunctions:
 
     @staticmethod
     def _normalize(text: str) -> str:
+        """Canonicalise an answer string for comparison: unwrap \\boxed{...},
+        lowercase, strip $ , and whitespace, and trim trailing punctuation."""
         text = str(text)
         m = re.search(r"\\boxed\{([^{}]+)\}", text)
         if m:
@@ -514,6 +628,9 @@ class RouterInstrumentation:
                 self.handles.append(module.register_forward_hook(self._make_hook(name)))
 
     def _make_hook(self, name: str):
+        """Build a forward hook for one gate module. On each call it takes the
+        argmax expert per token, histograms the selections, and appends the
+        per-expert usage fraction (one row per expert) to the CSV."""
         def hook(_module, _inp, output):
             try:
                 logits = output[0] if isinstance(output, (tuple, list)) else output
@@ -535,9 +652,106 @@ class RouterInstrumentation:
         return hook
 
     def step(self) -> None:
+        """Advance the logged step counter (called once per optimizer step)."""
         self._step += 1
 
     def remove(self) -> None:
+        """Detach all forward hooks. Always call this when training ends."""
+        for h in self.handles:
+            h.remove()
+        self.handles.clear()
+
+
+def _detect_moe_meta(model, default_experts: int = 64, default_topk: int = 8):
+    """Best-effort read of (num_experts, num_experts_per_tok) from the (possibly
+    nested) model config. MolmoE-1B == OLMoE-1B-7B => 64 experts, top-8."""
+    seen, stack = set(), [getattr(model, "config", None)]
+    experts = topk = None
+    while stack:
+        cfg = stack.pop()
+        if cfg is None or id(cfg) in seen:
+            continue
+        seen.add(id(cfg))
+        for ek in ("num_experts", "n_routed_experts", "moe_num_experts", "num_local_experts"):
+            v = getattr(cfg, ek, None)
+            if isinstance(v, int) and v > 1 and experts is None:
+                experts = v
+        for tk in ("num_experts_per_tok", "moe_top_k", "n_activated_experts", "num_selected_experts"):
+            v = getattr(cfg, tk, None)
+            if isinstance(v, int) and v >= 1 and topk is None:
+                topk = v
+        for sub in ("text_config", "llm_config", "language_model_config", "vision_config"):
+            stack.append(getattr(cfg, sub, None))
+    return experts or default_experts, topk or default_topk
+
+
+class RouteChurnTracker:
+    """Captures per-token top-k expert selections from MoE gate Linears so route
+    CHURN can be measured between theta_old (generation) and theta (update).
+
+    A gate is detected as any nn.Linear whose out_features == num_experts (robust
+    to Molmo/OLMoE submodule naming). Capture is OFF by default and only active
+    inside `capture(batch_size, seq_len)`, so ordinary generation / log-prob
+    forwards are untouched and pay no cost.
+
+    The gate receives hidden states reshaped to (B*L, hidden) row-major, so its
+    (B*L, E) output reshapes cleanly back to (B, L, E); token (b, l) lives at
+    flat index b*L + l.
+    """
+
+    def __init__(self, model, num_experts: int, top_k: int) -> None:
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.enabled = False
+        self._B = None
+        self._L = None
+        self._buffer: List[torch.Tensor] = []
+        self.handles = []
+        self.gate_names: List[str] = []
+        for name, module in model.named_modules():
+            if isinstance(module, torch.nn.Linear) and module.out_features == num_experts:
+                self.gate_names.append(name)
+                self.handles.append(module.register_forward_hook(self._hook))
+
+    def _hook(self, _module, _inp, output):
+        """Forward hook on a gate Linear. Only records while `enabled` (inside
+        `capture`). Reshapes the (B*L, E) gate logits back to (B, L, E), takes
+        the top-k expert ids per token, and appends them to the buffer. Skips
+        single-token autoregressive gen calls where B*L doesn't match."""
+        if not self.enabled:
+            return
+        logits = output[0] if isinstance(output, (tuple, list)) else output
+        if not isinstance(logits, torch.Tensor):
+            return
+        e = logits.shape[-1]
+        flat = logits.reshape(-1, e)
+        if self._B is None or self._L is None or flat.size(0) != self._B * self._L:
+            return  # e.g. autoregressive single-token gen call -> skip
+        resh = flat.reshape(self._B, self._L, e)
+        topk = resh.topk(self.top_k, dim=-1).indices  # (B, L, k)
+        self._buffer.append(topk.detach())
+
+    @contextlib.contextmanager
+    def capture(self, batch_size: int, seq_len: int):
+        """Context manager that turns the gate hooks on for one forward pass.
+        Records the expected (batch_size, seq_len) so the hook can reshape the
+        flattened gate output, resets the buffer on entry, and disables capture
+        on exit."""
+        self._B, self._L, self._buffer, self.enabled = batch_size, seq_len, [], True
+        try:
+            yield
+        finally:
+            self.enabled = False
+
+    def last_topk(self) -> Optional[torch.Tensor]:
+        """Stack the per-layer buffers from the last `capture` into a single
+        (num_layers, B, L, k) tensor, or None if nothing was recorded."""
+        if not self._buffer:
+            return None
+        return torch.stack(self._buffer, dim=0)  # (num_layers, B, L, k)
+
+    def remove(self) -> None:
+        """Detach all gate hooks. Always call this when training ends."""
         for h in self.handles:
             h.remove()
         self.handles.clear()
@@ -559,6 +773,17 @@ class MolmoGRPOTrainer(GRPOTrainer):
     """
 
     def __init__(self, model, processing_class, reward_funcs, args, train_dataset=None, **kwargs):
+        """Construct the trainer and backfill everything older TRL (0.15.2) does
+        not provide.
+
+        After the base GRPOTrainer init this:
+          * mirrors eos/pad ids off the tokenizer when missing;
+          * shims newer-TRL generation attrs (temperature, top_p, ...);
+          * reads the off-policy / clip knobs (mu, G, epsilon, delta, ISL)
+            straight off `args` so they actually take effect on 0.15.2;
+          * initialises the generation-reuse counter (`_step`) and buffer; and
+          * builds the RouteChurnTracker when `track_route_churn` is set.
+        """
         super().__init__(
             model=model,
             processing_class=processing_class,
@@ -625,6 +850,27 @@ class MolmoGRPOTrainer(GRPOTrainer):
         if not hasattr(self, "_logs"):
             self._logs = defaultdict(list)
 
+        # --- Route-churn tracker (the core RIFT instrument) ----------------
+        # Hooks every MoE gate so we can snapshot per-token top-k expert ids at
+        # theta_old (generation) and theta (update) and diff them. Detected by
+        # out_features == num_experts so it is robust to Molmo's module naming.
+        self._churn = None
+        if getattr(args, "track_route_churn", False):
+            n_exp, topk = _detect_moe_meta(self.model)
+            tracker = RouteChurnTracker(self.model, n_exp, topk)
+            if tracker.handles:
+                self._churn = tracker
+                logger.info(
+                    "Route-churn tracking ON: %d gate modules, num_experts=%d, top_k=%d",
+                    len(tracker.handles), n_exp, topk,
+                )
+            else:
+                tracker.remove()
+                logger.warning(
+                    "track_route_churn requested but no gate Linear (out_features==%d) "
+                    "was found; disabling churn tracking.", n_exp,
+                )
+
     # -- TRL 0.15.x entrypoint bridges ---------------------------------------
     # transformers' training_step calls self._prepare_inputs(inputs) then
     # self.compute_loss(model, inputs). In 0.15.2 the GRPO generation+scoring
@@ -632,6 +878,12 @@ class MolmoGRPOTrainer(GRPOTrainer):
     # overrides target a newer TRL that names them _generate_and_score_completions
     # and _compute_loss, so bridge the old entrypoints to the new methods.
     def training_step(self, model, inputs, num_items_in_batch=None):
+        """Run one micro-step and advance the generation-reuse counter.
+
+        transformers calls this once per gradient-accumulation sub-batch, which
+        is exactly the cadence the _prepare_inputs generate-vs-reuse gate keys
+        off of, so we bump `self._step` here (0.15.2 doesn't do it for us).
+        """
         # 0.15.2's training_step does not maintain the generation-reuse counter,
         # so advance it here. transformers calls training_step once per
         # micro-step (i.e. once per gradient-accumulation sub-batch), which is
@@ -645,6 +897,9 @@ class MolmoGRPOTrainer(GRPOTrainer):
         return out
 
     def get_train_dataloader(self):
+        """Scale the per-step batch by G (steps_per_generation) for the breadth
+        axis, so one generation covers G optimizer steps. Idempotent via a
+        cached base batch size."""
         # Breadth axis (steps_per_generation = G): make each dataloader pull
         # yield per_device_batch * G prompt-rows. _prepare_inputs generates once
         # over the whole big batch, splits the scored result into G slices, and
@@ -687,6 +942,12 @@ class MolmoGRPOTrainer(GRPOTrainer):
         return parts
 
     def _prepare_inputs(self, inputs):
+        """Either generate fresh rollouts or replay a buffered slice.
+
+        Decides via `_step % (G*mu)`: on a generation step it scores the big
+        batch and splits it into G buffered slices; otherwise it returns the
+        slice for the current step. See the detailed off-policy notes below.
+        """
         # Generate-vs-reuse gate with BOTH off-policy knobs (newer-TRL semantics).
         #
         #   G  = steps_per_generation (breadth): one generation batch is split
@@ -715,6 +976,8 @@ class MolmoGRPOTrainer(GRPOTrainer):
         return self._buffered_inputs[self._step % g]
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        """transformers entrypoint. Delegates to _compute_loss; returning raw
+        outputs is unsupported here (GRPO only needs the scalar loss)."""
         if return_outputs:
             raise ValueError("MolmoGRPOTrainer does not support returning outputs")
         return self._compute_loss(model, inputs)
@@ -829,6 +1092,17 @@ class MolmoGRPOTrainer(GRPOTrainer):
 
     # -- generation + scoring ------------------------------------------------
     def _generate_and_score_completions(self, inputs):
+        """Roll out completions for one batch of prompts and score them.
+
+        Pipeline: (1) process + sample one completion per row via Molmo's
+        single-example API; (2) left-pad prompts, right-pad completions;
+        (3) batch the image tensors with padding-aware index shifts; (4) build
+        the EOS-truncated completion mask; (5) snapshot pi_theta_old log-probs
+        (and the theta_old routing top-k) when the batch will be reused;
+        (6) decode, compute rewards and group-relative advantages. Returns the
+        scored batch dict consumed by _compute_loss (and split by
+        _split_scored_batch when G > 1).
+        """
         device = self.accelerator.device
         mode = "train" if self.model.training else "eval"
 
@@ -920,6 +1194,16 @@ class MolmoGRPOTrainer(GRPOTrainer):
             else:
                 ref_per_token_logps = None
 
+        # 5b) theta_old routing snapshot: per-token top-k experts for the
+        # completion, captured under the SAME parameters used to generate. Only
+        # meaningful when the batch will be reused (G*mu > 1); on-policy steps
+        # have theta == theta_old so churn is identically zero and we skip it.
+        old_route_topk = None
+        if self._churn is not None and reuse:
+            old_route_topk = self._capture_route_topk(
+                prompt_completion_ids, attention_mask, image_batch, logits_to_keep
+            )
+
         # 6) Decode + rewards + advantages.
         completions_text = self._tok.batch_decode(completion_ids, skip_special_tokens=True)
         completions = completions_text  # non-conversational dataset
@@ -965,6 +1249,8 @@ class MolmoGRPOTrainer(GRPOTrainer):
             output["old_per_token_logps"] = old_per_token_logps
         if ref_per_token_logps is not None:
             output["ref_per_token_logps"] = ref_per_token_logps
+        if old_route_topk is not None:
+            output["old_route_topk"] = old_route_topk
         if image_batch is not None:
             output.update(image_batch)  # images, image_input_idx, image_masks
         return output
@@ -1020,6 +1306,15 @@ class MolmoGRPOTrainer(GRPOTrainer):
         return logps, entropies
 
     def _compute_loss(self, model, inputs):
+        """GRPO/PPO surrogate loss for one (possibly reused) scored batch.
+
+        Recomputes per-token log-probs and entropies under the CURRENT theta,
+        optionally captures theta routing and diffs it against the theta_old
+        snapshot to get route churn, forms the importance ratio r = pi_theta /
+        pi_theta_old (per-token for GRPO, sequence geometric mean for GSPO),
+        applies the clipped surrogate (+ optional KL when beta>0), and records
+        the clip/ratio/churn diagnostics that feed the RIFT figures.
+        """
         prompt_ids, prompt_mask = inputs["prompt_ids"], inputs["prompt_mask"]
         completion_ids, completion_mask = inputs["completion_ids"], inputs["completion_mask"]
         input_ids = torch.cat([prompt_ids, completion_ids], dim=1)
@@ -1038,6 +1333,17 @@ class MolmoGRPOTrainer(GRPOTrainer):
             model, input_ids, attention_mask, logits_to_keep,
             compute_entropy=True, image_batch=image_batch,
         )
+
+        # theta routing snapshot + per-token route churn vs the theta_old snapshot
+        # taken at generation time. churn_t = 1 - |TopK_theta(t) ∩ TopK_theta_old(t)| / k.
+        churn_mean = churn_max = None
+        if self._churn is not None and "old_route_topk" in inputs:
+            cur_route_topk = self._capture_route_topk(
+                input_ids, attention_mask, image_batch, logits_to_keep
+            )
+            old_route_topk = inputs["old_route_topk"]
+            if cur_route_topk is not None and cur_route_topk.shape == old_route_topk.shape:
+                churn_mean, churn_max = self._route_churn(cur_route_topk, old_route_topk)
 
         if self.beta != 0.0:
             ref = inputs["ref_per_token_logps"]
@@ -1070,13 +1376,18 @@ class MolmoGRPOTrainer(GRPOTrainer):
             # Two-sided GRPO: cap the unclipped ratio from above so a single
             # exploding token cannot dominate the surrogate objective.
             coef_1 = torch.clamp(coef_1, max=self.delta)
+        # Standard PPO clip: coef_2 is the ratio clamped to [1-eps_low, 1+eps_high].
         coef_2 = torch.clamp(coef_1, 1 - self.epsilon_low, 1 + self.epsilon_high)
+        # Surrogate = min(unclipped, clipped) * advantage; negate for a loss to
+        # MINIMISE. Taking the min is what makes the clip one-sided per token.
         per_token_loss1 = coef_1 * adv
         per_token_loss2 = coef_2 * adv
         per_token_loss = -torch.min(per_token_loss1, per_token_loss2)
         if self.beta != 0.0:
             per_token_loss = per_token_loss + self.beta * per_token_kl
 
+        # Average the loss over the unmasked completion tokens only (padding and
+        # post-EOS tokens are excluded via completion_mask).
         loss = (per_token_loss * completion_mask).sum() / completion_mask.sum().clamp_min(1.0)
 
         # --- clip + importance-ratio diagnostics (RIFT signal) --------------
@@ -1106,37 +1417,108 @@ class MolmoGRPOTrainer(GRPOTrainer):
                 self._metrics["importance_ratio/abs_dev_mean"].append(
                     (masked_ratio - 1.0).abs().mean().item()
                 )
-            self._log_rift_tokens(full_ratio, entropies, advantages, completion_mask)
+            if churn_mean is not None:
+                cm = churn_mean[mask]
+                if cm.numel():
+                    self._metrics["route_churn/mean"].append(cm.mean().item())
+                    self._metrics["route_churn/max"].append(churn_max[mask].max().item())
+            self._log_rift_tokens(
+                full_ratio, entropies, advantages, completion_mask, churn_mean, churn_max
+            )
 
         return loss
 
-    def _log_rift_tokens(self, ratio, entropies, advantages, completion_mask):
-        """Append per-token (ratio, entropy, advantage) rows for completion
-        tokens to ./logs.csv. This is the raw substrate for the RIFT figures
-        (entropy vs |r-1|, clip-rate vs entropy decile). One file open per call
-        keeps it cheap relative to the Molmo forward."""
+    def _capture_route_topk(self, input_ids, attention_mask, image_batch, logits_to_keep):
+        """Run one no-grad forward with the gate hooks live and return per-token
+        top-k expert ids for the COMPLETION span only.
+
+        Returns a tensor of shape (B, num_layers, C, k) so it slices along dim 0
+        in lockstep with the other batch tensors (see _split_scored_batch), or
+        None if tracking is off / no gates fired. Capture runs in eval() so the
+        churn reflects PARAMETER drift, not LoRA-dropout noise.
+        """
+        if self._churn is None:
+            return None
+        model_inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
+        if image_batch is not None:
+            model_inputs["images"] = image_batch["images"]
+            model_inputs["image_input_idx"] = image_batch["image_input_idx"]
+            model_inputs["image_masks"] = image_batch["image_masks"]
+        b, l = input_ids.shape
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            with torch.no_grad(), self._churn.capture(b, l):
+                self.model(**model_inputs)
+        finally:
+            if was_training:
+                self.model.train()
+        topk = self._churn.last_topk()  # (num_layers, B, L, k) or None
+        if topk is None:
+            return None
+        topk = topk[:, :, -logits_to_keep:, :]            # (num_layers, B, C, k)
+        return topk.permute(1, 0, 2, 3).contiguous()      # (B, num_layers, C, k)
+
+    @staticmethod
+    def _route_churn(cur_topk, old_topk):
+        """Per-token route churn between two (B, num_layers, C, k) top-k id sets.
+
+        churn = 1 - |intersection| / k, computed per layer then reduced over
+        layers. Returns (churn_mean, churn_max), each (B, C).
+        """
+        k = cur_topk.size(-1)
+        # (B, L, C, k_cur, k_old): does each current expert appear in the old set?
+        match = (cur_topk.unsqueeze(-1) == old_topk.unsqueeze(-2)).any(dim=-1)
+        intersect = match.sum(dim=-1).float()            # (B, num_layers, C)
+        churn_layer = 1.0 - intersect / k
+        return churn_layer.mean(dim=1), churn_layer.amax(dim=1)
+
+    def _log_rift_tokens(
+        self, ratio, entropies, advantages, completion_mask, churn_mean=None, churn_max=None
+    ):
+        """Append per-completion-token rows to ./logs.csv with a (step, row,
+        token_pos) join key so route churn can be aligned to the importance
+        ratio, entropy and advantage of the exact same token. churn_* are NaN on
+        on-policy steps (no theta_old snapshot). This is the raw substrate for
+        the RIFT figures (churn vs |r-1|, clip-rate vs entropy decile)."""
         if entropies is None:
             return
         mask = completion_mask.bool()
         if not mask.any():
             return
-        adv_tok = advantages.unsqueeze(1).expand_as(ratio)
-        r = ratio[mask].reshape(-1).tolist()
-        ent = entropies[mask].reshape(-1).tolist()
-        a = adv_tok[mask].reshape(-1).tolist()
+        b, c = completion_mask.shape
+        device = completion_mask.device
+        rows = torch.arange(b, device=device).unsqueeze(1).expand(b, c)
+        poss = torch.arange(c, device=device).unsqueeze(0).expand(b, c)
+        adv_tok = advantages.unsqueeze(1).expand(b, c)
+        if churn_mean is None:
+            churn_mean = torch.full((b, c), float("nan"), device=device)
+            churn_max = torch.full((b, c), float("nan"), device=device)
+
+        def sel(t):
+            return t[mask].reshape(-1).tolist()
+
+        row_, pos_ = sel(rows), sel(poss)
+        r_, e_, a_ = sel(ratio), sel(entropies), sel(adv_tok)
+        cm_, cx_ = sel(churn_mean), sel(churn_max)
         file_exists = os.path.exists("./logs.csv")
         with open("./logs.csv", "a", encoding="utf-8") as f:
             if not file_exists:
-                f.write("step,ratio,entropy,advantage\n")
+                f.write("step,row,token_pos,ratio,entropy,advantage,churn_mean,churn_max\n")
             step = self._step
-            for ri, ei, ai in zip(r, ent, a):
-                f.write(f"{step},{ri},{ei},{ai}\n")
+            for ro, po, ri, ei, ai, cmi, cxi in zip(row_, pos_, r_, e_, a_, cm_, cx_):
+                f.write(f"{step},{int(ro)},{int(po)},{ri},{ei},{ai},{cmi},{cxi}\n")
 
 
 # ---------------------------------------------------------------------------
 # Pipeline.
 # ---------------------------------------------------------------------------
 class MolmoGRPOPipeline:
+    """Top-level orchestrator: load the model, build the dataset, assemble the
+    GRPOConfig, attach the RIFT instrumentation, run training, and clean up the
+    hooks. `run()` is the single entry point used by `main()` and the Modal app.
+    """
+
     def __init__(
         self,
         model_config: Optional[ModelConfig] = None,
@@ -1149,12 +1531,25 @@ class MolmoGRPOPipeline:
         self.training_config.validate()
 
     def run(self) -> None:
+        """Execute the full training run end to end and persist the model.
+
+        Loads MolmoE, matches the AMP flags to the loaded dtype, builds the
+        dataset, constructs GRPOConfig (with the newer-TRL knobs attached
+        post-construction), wires up the optional router-usage probe and the
+        route-churn tracker, trains, saves, and removes all hooks in a finally
+        block.
+        """
         use_cuda = torch.cuda.is_available()
         if not use_cuda:
             logger.warning("CUDA not available; MolmoE will be extremely slow on CPU.")
 
         loader = MolmoLoader(self.model_config, use_cuda)
         model, processor = loader.load()
+
+        # Match the trainer's AMP flags to the dtype actually loaded: bf16 on
+        # A100 (sm_80+), fp16 on Turing. They are mutually exclusive.
+        is_bf16 = loader.dtype == torch.bfloat16
+        is_fp16 = loader.dtype == torch.float16
 
         router_probe = None
         if self.model_config.instrument_router:
@@ -1182,8 +1577,8 @@ class MolmoGRPOPipeline:
             report_to=tc.report_to,
             run_name=tc.build_run_name(),
             use_vllm=tc.use_vllm,
-            fp16=use_cuda,
-            bf16=False,
+            fp16=is_fp16,
+            bf16=is_bf16,
             gradient_checkpointing=tc.gradient_checkpointing,
             dataloader_num_workers=tc.dataloader_num_workers,
             dataloader_pin_memory=tc.dataloader_pin_memory,
@@ -1202,6 +1597,7 @@ class MolmoGRPOPipeline:
         grpo_config.scale_rewards = tc.scale_rewards
         grpo_config.delta = tc.delta
         grpo_config.top_p = tc.top_p
+        grpo_config.track_route_churn = self.model_config.track_route_churn
 
         trainer = MolmoGRPOTrainer(
             model=model,
@@ -1226,9 +1622,12 @@ class MolmoGRPOPipeline:
         finally:
             if router_probe is not None:
                 router_probe.remove()
+            if getattr(trainer, "_churn", None) is not None:
+                trainer._churn.remove()
 
 
 def main() -> None:
+    """Run the pipeline with default configs (used for `python molmoe_grpo_training.py`)."""
     MolmoGRPOPipeline().run()
 
 
