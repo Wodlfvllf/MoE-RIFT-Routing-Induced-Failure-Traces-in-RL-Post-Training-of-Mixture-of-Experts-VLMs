@@ -127,23 +127,47 @@ class ModelConfig:
     finetune_mode: str = "lora"
     lora_r: int = 16
     lora_alpha: int = 32
-    lora_dropout: float = 0.05
+    # Keep policy log-prob ratios deterministic; dropout would look like drift.
+    lora_dropout: float = 0.0
     # Molmo/OLMoE block projection names. The loader auto-detects and falls
     # back to a regex if these exact names are absent.
     lora_target_modules: Sequence[str] = ("att_proj", "attn_out", "ff_proj", "ff_out")
     lora_bias: str = "none"
+    # Also LoRA the MoE expert SwiGLU projections (gate_proj/up_proj/down_proj).
+    # Off by default (the variant experiments adapt attention only); the
+    # collapse run turns it on so the model has the capacity to climb then
+    # collapse. The delta_t decomposition still isolates the routing slice.
+    lora_include_experts: bool = False
 
     # Stable baseline keeps the MoE routers frozen. Flip to True for the
-    # collapse-induction / route-churn ablation (the RIFT signal).
+    # collapse-induction / route-churn ablation (the RIFT signal). When True the
+    # gate is trained as a FULL parameter (no LoRA) so routing can actually drift.
     train_router: bool = False
-    # Substrings used to find router/gate params on the MoE blocks.
-    router_keywords: Sequence[str] = ("mlp.gate", "router", "gate")
+    # Substring(s) that identify the router/gate weight on a MoE block. Must NOT
+    # match the expert projections (gate_proj/up_proj/down_proj): MolmoE's router
+    # is `...mlp.gate.weight`, the experts are `...mlp.experts.N.gate_proj...`, so
+    # "mlp.gate" hits the router only (a bare "gate" would wrongly catch gate_proj).
+    router_keywords: Sequence[str] = ("mlp.gate",)
     # Log per-step expert selection histograms from the routers.
     instrument_router: bool = True
     # Track per-token top-k route CHURN between theta_old (generation) and theta
     # (update). This is the core RIFT measurement; adds one extra forward per
     # update step when a batch is reused (mu>1 or G>1). Set False to disable.
     track_route_churn: bool = True
+
+    # Router/MoE architecture variant (see moe_variants.VARIANTS). "none" keeps
+    # MolmoE's stock top-8 weighted-average block; any other key rebinds every
+    # MoE block's forward to that experiment-matrix variant (A1..G2).
+    moe_variant: str = "none"
+    # Extra kwargs forwarded to the variant builder (e.g. kernel_size, tau, p,
+    # beta, n_components, bottleneck). See each build_* in moe_variants.
+    moe_variant_kwargs: dict = field(default_factory=dict)
+    # Route-effect (delta_t) measurement probe: one forced-old-route forward per
+    # loss to log the routing-drift slice of the IS ratio (-> route_effect.csv).
+    # Requires track_route_churn (uses the theta_old route snapshot). When no
+    # moe_variant is set it patches the behaviorally-identical 'baseline' forward
+    # so the stock router becomes force-route-capable. Off by default (adds a fwd).
+    measure_route_effect: bool = False
 
 
 @dataclass
@@ -225,6 +249,36 @@ class TrainingConfig:
     scale_rewards: bool = True
     # Optional two-sided upper clamp on coef_1 (TRL "delta"). None disables it.
     delta: Optional[float] = None
+
+    # --- Router architecture + Pillar-E / C4 / D1 auxiliary losses -----------
+    # These coefficients ride on top of whatever moe_variant is selected.
+    router_entropy_coef: float = 0.0     # E2: maximise router entropy
+    router_stability_coef: float = 0.0   # E1: penalise |p_t - p_{t-1}|^2
+    router_margin_coef: float = 0.0      # E3: enforce a top1-top2 logit margin
+    router_margin_target: float = 0.1
+    compute_penalty_coef: float = 0.0    # C4: penalise active-expert count
+    ae_recon_coef: float = 0.0           # D1: per-expert autoencoder recon loss
+    # Standard MoE load-balancing aux loss (Switch/Mixtral/OLMoE). Coef 0.01 is
+    # the OLMoE value; this is what practitioners add to keep routing balanced
+    # while training the gate. 0.0 = off (stock MolmoE has no aux loss).
+    router_aux_coef: float = 0.0
+
+    # Micro-batch for the per-token log-prob forwards. Molmo materializes full
+    # (rows, L, V) logits (V~152k) then upcasts to fp32, so a whole-batch forward
+    # OOMs once experts are trainable. 0 => whole batch (unchanged). >0 chunks the
+    # forward; log-probs are per-row independent so the result is bit-identical.
+    logps_micro_batch_size: int = 0
+
+    # --- Pillar H.5: one-sided route trust region (the RL-objective fix) ------
+    # When True, the ROUTE slice of the importance ratio (delta_t) is clamped
+    # before the PPO surrogate: generously (rtr_c_plus) when advantage>=0, tightly
+    # (rtr_c_minus) on delta_t>0 when advantage<0 -- the {A<0, delta>0} quadrant
+    # that drives collapse. The weight slice (param_effect) is left untouched.
+    # Reuses the forced-old-route counterfactual forward, so it implies the
+    # route-effect forcer. False => ordinary GRPO ratio (no behaviour change).
+    route_trust_region: bool = False
+    rtr_c_plus: float = 0.2     # generous cap on |delta_t| (and on delta_t>0, A>=0)
+    rtr_c_minus: float = 0.02   # tight cap on delta_t>0 when A<0 (the danger)
 
     logging_steps: int = 1
     save_steps: int = 50
@@ -383,6 +437,7 @@ class MolmoLoader:
 
         model = self._configure_finetuning(model)
         self._configure_router(model)
+        self._configure_moe_variant(model)
         return model, processor
 
     @staticmethod
@@ -452,6 +507,8 @@ class MolmoLoader:
                 present.add(leaf)
             if isinstance(module, torch.nn.Linear) and regex.search(leaf):
                 linear_names.add(leaf)
+        if self.config.lora_include_experts:
+            present |= {"gate_proj", "up_proj", "down_proj"}
         if present:
             return sorted(present)
         if linear_names:
@@ -487,6 +544,27 @@ class MolmoLoader:
             self.config.train_router,
         )
 
+    def _configure_moe_variant(self, model) -> None:
+        """Rebind every MoE block's forward to the configured experiment-matrix
+        variant (moe_variants.VARIANTS). No-op for moe_variant='none' (stock
+        MolmoE routing). Imported lazily so torch stays loaded after pyarrow."""
+        variant = getattr(self.config, "moe_variant", "none")
+        # The route-effect probe forces old routes inside the block forward,
+        # which only the patched (moe_variants) forwards honor. When the probe is
+        # on but no variant is selected, patch the behaviorally-identical
+        # 'baseline' forward so the stock router becomes force-route-capable.
+        if variant in (None, "none", "") and getattr(self.config, "measure_route_effect", False):
+            variant = "baseline"
+        if variant in (None, "none", ""):
+            return
+        from moe_variants import patch_moe_blocks
+
+        n = patch_moe_blocks(model, variant, **dict(self.config.moe_variant_kwargs))
+        logger.info(
+            "MoE variant '%s' patched onto %d blocks (kwargs=%s)",
+            variant, n, dict(self.config.moe_variant_kwargs),
+        )
+
 
 # ---------------------------------------------------------------------------
 # Dataset.
@@ -511,10 +589,13 @@ class MultimodalDatasetBuilder:
             image = row[cfg.image_column]
             if image is not None and getattr(image, "mode", None) not in (None, "RGB"):
                 image = image.convert("RGB")
+            answer = row[cfg.answer_column]
+            if isinstance(answer, list):
+                answer = answer[0]
             return {
                 "prompt": prompt,
                 "image": image,
-                "solution": str(row[cfg.answer_column]),
+                "solution": str(answer),
             }
 
         keep = {cfg.question_column, cfg.answer_column, cfg.image_column}
@@ -582,8 +663,9 @@ class RewardFunctions:
 
     @classmethod
     def _is_correct(cls, pred: str, gold) -> bool:
-        """True if `pred` equals `gold`. Tries symbolic math_verify first (when
-        enabled), then falls back to a normalised string comparison."""
+        """True if `pred` matches `gold`. Tries symbolic math_verify first (when
+        enabled), then ChartQA relaxed accuracy (numeric answers within 5%),
+        then a normalised string comparison."""
         if gold is None:
             return False
         gold = str(gold)
@@ -595,7 +677,18 @@ class RewardFunctions:
                     return True
             except Exception:
                 pass
+        p_num, g_num = cls._as_float(pred), cls._as_float(gold)
+        if p_num is not None and g_num is not None:
+            return abs(p_num - g_num) <= 0.05 * abs(g_num)
         return cls._normalize(pred) == cls._normalize(gold) and cls._normalize(gold) != ""
+
+    @staticmethod
+    def _as_float(text) -> Optional[float]:
+        """Parse a number from an answer string (drop %, $, commas), else None."""
+        try:
+            return float(re.sub(r"[,$%\s]", "", str(text)))
+        except ValueError:
+            return None
 
     @staticmethod
     def _normalize(text: str) -> str:
@@ -624,7 +717,7 @@ class RouterInstrumentation:
         self._step = 0
         self._wrote_header = os.path.exists(csv_path)
         for name, module in model.named_modules():
-            if name.endswith("mlp.gate") or module.__class__.__name__ in ("OlmoeSparseMoeBlock",):
+            if hasattr(module, "experts") and hasattr(module, "gate") and hasattr(module, "ff_norm"):
                 self.handles.append(module.register_forward_hook(self._make_hook(name)))
 
     def _make_hook(self, name: str):
@@ -633,7 +726,7 @@ class RouterInstrumentation:
         per-expert usage fraction (one row per expert) to the CSV."""
         def hook(_module, _inp, output):
             try:
-                logits = output[0] if isinstance(output, (tuple, list)) else output
+                logits = output[1] if isinstance(output, (tuple, list)) and len(output) > 1 else output
                 if not isinstance(logits, torch.Tensor) or logits.dim() < 2:
                     return
                 top = logits.argmax(dim=-1).reshape(-1)
@@ -708,8 +801,16 @@ class RouteChurnTracker:
         self._buffer: List[torch.Tensor] = []
         self.handles = []
         self.gate_names: List[str] = []
+        # Hook the MoE BLOCKS (not the gate Linears) and read their returned
+        # router_logits (output[1]). Correct for the stock block AND for every
+        # moe_variants router, whose final routing logits may differ from the
+        # raw gate output (conv/MLP/threshold/autoencoder/...).
         for name, module in model.named_modules():
-            if isinstance(module, torch.nn.Linear) and module.out_features == num_experts:
+            if (
+                hasattr(module, "experts")
+                and hasattr(module, "gate")
+                and hasattr(module, "ff_norm")
+            ):
                 self.gate_names.append(name)
                 self.handles.append(module.register_forward_hook(self._hook))
 
@@ -720,7 +821,7 @@ class RouteChurnTracker:
         single-token autoregressive gen calls where B*L doesn't match."""
         if not self.enabled:
             return
-        logits = output[0] if isinstance(output, (tuple, list)) else output
+        logits = output[1] if isinstance(output, (tuple, list)) and len(output) > 1 else output
         if not isinstance(logits, torch.Tensor):
             return
         e = logits.shape[-1]
@@ -861,15 +962,62 @@ class MolmoGRPOTrainer(GRPOTrainer):
             if tracker.handles:
                 self._churn = tracker
                 logger.info(
-                    "Route-churn tracking ON: %d gate modules, num_experts=%d, top_k=%d",
+                    "Route-churn tracking ON: %d MoE blocks, num_experts=%d, top_k=%d",
                     len(tracker.handles), n_exp, topk,
                 )
             else:
                 tracker.remove()
                 logger.warning(
-                    "track_route_churn requested but no gate Linear (out_features==%d) "
-                    "was found; disabling churn tracking.", n_exp,
+                    "track_route_churn requested but no MoE block was found; "
+                    "disabling churn tracking.",
                 )
+
+        # --- Router-level auxiliary losses (Pillar E / C4 / D1) ------------
+        # A single forward-hook probe collects each block's final router logits
+        # (and any stashed compute/recon penalty) during the grad forward so we
+        # can add entropy/stability/margin/compute/recon terms to the GRPO loss.
+        self.router_entropy_coef = getattr(args, "router_entropy_coef", 0.0)
+        self.router_stability_coef = getattr(args, "router_stability_coef", 0.0)
+        self.router_margin_coef = getattr(args, "router_margin_coef", 0.0)
+        self.router_margin_target = getattr(args, "router_margin_target", 0.1)
+        self.compute_penalty_coef = getattr(args, "compute_penalty_coef", 0.0)
+        self.ae_recon_coef = getattr(args, "ae_recon_coef", 0.0)
+        self.router_aux_coef = getattr(args, "router_aux_coef", 0.0)
+        self._logps_micro_bs = getattr(args, "logps_micro_batch_size", 0)
+        self._moe_variant = getattr(args, "moe_variant", "none")
+        self._reg = None
+        if any((
+            self.router_entropy_coef, self.router_stability_coef, self.router_margin_coef,
+            self.compute_penalty_coef, self.ae_recon_coef, self.router_aux_coef,
+        )):
+            from moe_variants import RouterLogitProbe
+
+            self._reg = RouterLogitProbe(self.model)
+            logger.info(
+                "Router reg ON (entropy=%.3g stability=%.3g margin=%.3g compute=%.3g "
+                "recon=%.3g load_balance=%.3g)",
+                self.router_entropy_coef, self.router_stability_coef, self.router_margin_coef,
+                self.compute_penalty_coef, self.ae_recon_coef, self.router_aux_coef,
+            )
+
+        # Route-effect (delta_t) probe: one forced-old-route counterfactual
+        # forward per loss measures the slice of the IS ratio caused purely by
+        # routing drift. The SAME forced forward feeds the Pillar-H.5 trust
+        # region, so enable the forcer when either the probe (logging) or the
+        # trust region (the fix) is on. Off by default (adds a forward).
+        self._route_effect = getattr(args, "measure_route_effect", False)
+        self._route_trust_region = getattr(args, "route_trust_region", False)
+        self._rtr_c_plus = getattr(args, "rtr_c_plus", 0.2)
+        self._rtr_c_minus = getattr(args, "rtr_c_minus", 0.02)
+        self._forcer = None
+        if self._route_effect or self._route_trust_region:
+            from moe_variants import RouteForcer
+
+            self._forcer = RouteForcer(self.model)
+            logger.info(
+                "Route-effect forcer ON: %d MoE blocks (probe=%s, trust_region=%s).",
+                len(self._forcer.blocks), self._route_effect, self._route_trust_region,
+            )
 
     # -- TRL 0.15.x entrypoint bridges ---------------------------------------
     # transformers' training_step calls self._prepare_inputs(inputs) then
@@ -1226,6 +1374,7 @@ class MolmoGRPOTrainer(GRPOTrainer):
             (self.accelerator.process_index + 1) * len(prompts),
         )
         advantages = advantages[process_slice]
+        local_rewards = rewards[process_slice]
 
         # 7) Metrics + text logs (kept minimal vs. the Kimi version).
         agg_lengths = self.accelerator.gather(completion_lengths)
@@ -1244,6 +1393,7 @@ class MolmoGRPOTrainer(GRPOTrainer):
             "completion_ids": completion_ids,
             "completion_mask": completion_mask,
             "advantages": advantages,
+            "rewards": local_rewards,
         }
         if old_per_token_logps is not None:
             output["old_per_token_logps"] = old_per_token_logps
@@ -1271,35 +1421,41 @@ class MolmoGRPOTrainer(GRPOTrainer):
         `logits_to_keep`, so compute full logits and slice the last K."""
         batch_size = batch_size or input_ids.size(0)
         all_logps, all_entropies = [], []
-        for start in range(0, input_ids.size(0), batch_size):
-            end = start + batch_size
-            model_inputs = {
-                "input_ids": input_ids[start:end],
-                "attention_mask": attention_mask[start:end],
-            }
-            if image_batch is not None:
-                model_inputs["images"] = image_batch["images"][start:end]
-                model_inputs["image_input_idx"] = image_batch["image_input_idx"][start:end]
-                model_inputs["image_masks"] = image_batch["image_masks"][start:end]
+        was_training = model.training
+        model.eval()
+        try:
+            for start in range(0, input_ids.size(0), batch_size):
+                end = start + batch_size
+                model_inputs = {
+                    "input_ids": input_ids[start:end],
+                    "attention_mask": attention_mask[start:end],
+                }
+                if image_batch is not None:
+                    model_inputs["images"] = image_batch["images"][start:end]
+                    model_inputs["image_input_idx"] = image_batch["image_input_idx"][start:end]
+                    model_inputs["image_masks"] = image_batch["image_masks"][start:end]
 
-            logits = model(**model_inputs).logits  # (b, L, V)
-            logits = logits[:, :-1, :]
-            logits = logits[:, -logits_to_keep:, :]
-            # Upcast to fp32 BEFORE temperature scaling and the log-softmax.
-            # MolmoE runs in fp16 on Turing; a log-softmax/entropy over the large
-            # vocab in fp16 overflows to inf/nan, which propagates into the loss
-            # and shows up as grad_norm == nan (the AMP scaler then skips the
-            # step, so nothing actually learns). The fp32 cast is cheap because
-            # only the last `logits_to_keep` positions are kept.
-            logits = logits.float()
-            logits = logits / self.temperature
+                logits = model(**model_inputs).logits  # (b, L, V)
+                logits = logits[:, :-1, :]
+                logits = logits[:, -logits_to_keep:, :]
+                # Upcast to fp32 BEFORE temperature scaling and the log-softmax.
+                # MolmoE runs in fp16 on Turing; a log-softmax/entropy over the large
+                # vocab in fp16 overflows to inf/nan, which propagates into the loss
+                # and shows up as grad_norm == nan (the AMP scaler then skips the
+                # step, so nothing actually learns). The fp32 cast is cheap because
+                # only the last `logits_to_keep` positions are kept.
+                logits = logits.float()
+                logits = logits / self.temperature
 
-            completion_ids = input_ids[start:end, -logits_to_keep:]
-            logps = selective_log_softmax(logits, completion_ids)
-            all_logps.append(logps)
-            if compute_entropy:
-                with torch.no_grad():
-                    all_entropies.append(entropy_from_logits(logits))
+                completion_ids = input_ids[start:end, -logits_to_keep:]
+                logps = selective_log_softmax(logits, completion_ids)
+                all_logps.append(logps)
+                if compute_entropy:
+                    with torch.no_grad():
+                        all_entropies.append(entropy_from_logits(logits))
+        finally:
+            if was_training:
+                model.train()
 
         logps = torch.cat(all_logps, dim=0)
         entropies = torch.cat(all_entropies, dim=0) if compute_entropy else None
@@ -1329,10 +1485,18 @@ class MolmoGRPOTrainer(GRPOTrainer):
                 "image_masks": inputs["image_masks"],
             }
 
+        # Collect each block's final router logits during this grad forward so
+        # the Pillar-E / C4 / D1 auxiliary losses can be built from them.
+        if self._reg is not None:
+            self._reg.reset()
+            self._reg.enabled = True
         per_token_logps, entropies = self._get_per_token_logps_and_entropies(
             model, input_ids, attention_mask, logits_to_keep,
+            batch_size=self._logps_micro_bs or None,
             compute_entropy=True, image_batch=image_batch,
         )
+        if self._reg is not None:
+            self._reg.enabled = False
 
         # theta routing snapshot + per-token route churn vs the theta_old snapshot
         # taken at generation time. churn_t = 1 - |TopK_theta(t) ∩ TopK_theta_old(t)| / k.
@@ -1344,6 +1508,22 @@ class MolmoGRPOTrainer(GRPOTrainer):
             old_route_topk = inputs["old_route_topk"]
             if cur_route_topk is not None and cur_route_topk.shape == old_route_topk.shape:
                 churn_mean, churn_max = self._route_churn(cur_route_topk, old_route_topk)
+
+        # Route-effect delta_t = log pi_theta(y|E_theta) - log pi_theta(y|E_old):
+        # the slice of the IS ratio from routing drift alone (current params, old
+        # routes forced). One extra forward; only on reuse steps (else ~0 since
+        # theta == theta_old). param_effect = the complementary parameter slice,
+        # so delta + param_effect == log_ratio exactly.
+        delta = param_effect = None
+        if self._forcer is not None and "old_route_topk" in inputs:
+            cf_logps = self._counterfactual_logps(
+                input_ids, attention_mask, image_batch, logits_to_keep,
+                inputs["old_route_topk"],
+            )
+            if cf_logps is not None:
+                delta = per_token_logps.detach() - cf_logps
+                old_lp = inputs.get("old_per_token_logps")
+                param_effect = None if old_lp is None else (cf_logps - old_lp)
 
         if self.beta != 0.0:
             ref = inputs["ref_per_token_logps"]
@@ -1364,6 +1544,24 @@ class MolmoGRPOTrainer(GRPOTrainer):
         # average it over the (masked) completion to get one geometric-mean ratio
         # per sequence, then broadcast back to token shape.
         log_ratio = per_token_logps - old_logps
+        # Pillar H.5 one-sided route trust region: rebuild the ratio with its
+        # ROUTE slice delta_t clamped, leaving the weight slice param_effect
+        # (= cf_logps - old_logps, gradient-free) untouched. The upper cap is
+        # generous when advantage>=0 and tiny (rtr_c_minus) when advantage<0, the
+        # one {A<0, delta>0} quadrant PPO's clip leaves unprotected. cf_logps is a
+        # no_grad forward and old_logps is frozen, so only delta_t carries
+        # gradient (stop-gradient on the forced old-route likelihood). With the
+        # caps wide this is exactly log_ratio above.
+        if self._route_trust_region and param_effect is not None:
+            c_hi = torch.where(
+                adv >= 0,
+                adv.new_tensor(self._rtr_c_plus),
+                adv.new_tensor(self._rtr_c_minus),
+            )
+            delta_clipped = torch.minimum(
+                torch.clamp(per_token_logps - cf_logps, min=-self._rtr_c_plus), c_hi
+            )
+            log_ratio = param_effect + delta_clipped
         if self.importance_sampling_level == "token":
             log_iw = log_ratio
         else:  # "sequence"
@@ -1425,7 +1623,47 @@ class MolmoGRPOTrainer(GRPOTrainer):
             self._log_rift_tokens(
                 full_ratio, entropies, advantages, completion_mask, churn_mean, churn_max
             )
+            if delta is not None:
+                self._log_route_effect(
+                    delta, param_effect, full_ratio, advantages, completion_mask,
+                    churn_mean, inputs.get("rewards"),
+                )
 
+        loss = self._add_router_reg(loss, input_ids.size(0))
+        return loss
+
+    def _add_router_reg(self, loss, batch_size):
+        """Add the Pillar-E (entropy/stability/margin), C4 (compute budget) and
+        D1 (autoencoder reconstruction) auxiliary terms collected by self._reg
+        during the grad forward. No-op when no router-reg coef is set."""
+        if self._reg is None:
+            return loss
+        from moe_variants import router_reg_losses
+
+        reg = router_reg_losses(
+            self._reg.logits, batch_size,
+            self.router_entropy_coef, self.router_stability_coef,
+            self.router_margin_coef, self.router_margin_target,
+        )
+        for k, v in reg.items():
+            loss = loss + v
+            self._metrics[k].append(v.item())
+        if self.compute_penalty_coef and self._reg.softactive:
+            sa = torch.stack(self._reg.softactive).mean()
+            loss = loss + self.compute_penalty_coef * sa
+            self._metrics["router_reg/active_experts"].append(sa.item())
+        if self.ae_recon_coef and self._reg.recon:
+            rc = torch.stack(self._reg.recon).mean()
+            loss = loss + self.ae_recon_coef * rc
+            self._metrics["router_reg/ae_recon"].append(rc.item())
+        if self.router_aux_coef and self._reg.logits:
+            from moe_variants import router_load_balance_loss
+
+            aux = router_load_balance_loss(self._reg.logits, self._churn.top_k if self._churn else 8)
+            if aux is not None:
+                loss = loss + self.router_aux_coef * aux
+                self._metrics["router_reg/load_balance"].append(aux.item())
+        self._reg.reset()
         return loss
 
     def _capture_route_topk(self, input_ids, attention_mask, image_batch, logits_to_keep):
@@ -1436,26 +1674,38 @@ class MolmoGRPOTrainer(GRPOTrainer):
         in lockstep with the other batch tensors (see _split_scored_batch), or
         None if tracking is off / no gates fired. Capture runs in eval() so the
         churn reflects PARAMETER drift, not LoRA-dropout noise.
+
+        Micro-batched like the grad / counterfactual forwards: Molmo materialises
+        (rows, L, V) logits that accelerate upcasts to fp32, so a whole-batch
+        capture spikes memory even though we only read the gate top-k. Routing is
+        per-row independent, so concatenating per-chunk captures along the batch
+        axis is identical to one whole-batch capture.
         """
         if self._churn is None:
             return None
-        model_inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
-        if image_batch is not None:
-            model_inputs["images"] = image_batch["images"]
-            model_inputs["image_input_idx"] = image_batch["image_input_idx"]
-            model_inputs["image_masks"] = image_batch["image_masks"]
-        b, l = input_ids.shape
+        B, l = input_ids.shape
+        mb = self._logps_micro_bs or B
         was_training = self.model.training
         self.model.eval()
+        chunks = []
         try:
-            with torch.no_grad(), self._churn.capture(b, l):
-                self.model(**model_inputs)
+            for s in range(0, B, mb):
+                e = min(s + mb, B)
+                model_inputs = {"input_ids": input_ids[s:e], "attention_mask": attention_mask[s:e]}
+                if image_batch is not None:
+                    model_inputs["images"] = image_batch["images"][s:e]
+                    model_inputs["image_input_idx"] = image_batch["image_input_idx"][s:e]
+                    model_inputs["image_masks"] = image_batch["image_masks"][s:e]
+                with torch.no_grad(), self._churn.capture(e - s, l):
+                    self.model(**model_inputs)
+                part = self._churn.last_topk()  # (num_layers, e-s, L, k) or None
+                if part is None:
+                    return None
+                chunks.append(part)
         finally:
             if was_training:
                 self.model.train()
-        topk = self._churn.last_topk()  # (num_layers, B, L, k) or None
-        if topk is None:
-            return None
+        topk = torch.cat(chunks, dim=1)                   # (num_layers, B, L, k)
         topk = topk[:, :, -logits_to_keep:, :]            # (num_layers, B, C, k)
         return topk.permute(1, 0, 2, 3).contiguous()      # (B, num_layers, C, k)
 
@@ -1508,6 +1758,114 @@ class MolmoGRPOTrainer(GRPOTrainer):
             step = self._step
             for ro, po, ri, ei, ai, cmi, cxi in zip(row_, pos_, r_, e_, a_, cm_, cx_):
                 f.write(f"{step},{int(ro)},{int(po)},{ri},{ei},{ai},{cmi},{cxi}\n")
+
+    def _counterfactual_logps(
+        self, input_ids, attention_mask, image_batch, logits_to_keep, old_route_topk
+    ):
+        """Per-token completion log-probs under the OLD routes but CURRENT params:
+        one no-grad forward with every MoE block forced to the theta_old top-k
+        selection (the route-effect delta_t counterfactual).
+
+        old_route_topk is (B, num_layers, C, k); prompt positions are padded with
+        -1 so the blocks route them normally (identical in both forwards, so they
+        cancel in delta). Returns (B, C) log-probs or None if shapes don't line up.
+        """
+        forcer = self._forcer
+        if forcer is None or not forcer.blocks:
+            return None
+        B, nl, C, k = old_route_topk.shape
+        if nl != len(forcer.blocks):
+            return None
+        P = input_ids.size(1) - C                              # prompt length
+        if P < 0:
+            return None
+        pad = old_route_topk.new_full((B, nl, P, k), -1)
+        full = torch.cat([pad, old_route_topk], dim=2)         # (B, num_layers, L, k)
+        full = full.permute(1, 0, 2, 3).contiguous()           # (num_layers, B, L, k)
+        # Micro-batch HERE rather than inside the logps helper: route forcing is
+        # per-block over the whole batch (block._rift_force is (rows, L, k)), so
+        # the forced-route tensor must be sliced in lockstep with the rows of
+        # each chunk. full[:, s:e] keeps (num_layers, mb, L, k) aligned with
+        # input_ids[s:e]. Routing is per-row independent, so concatenating the
+        # per-chunk log-probs is identical to one whole-batch forced forward.
+        mb = self._logps_micro_bs or B
+        out = []
+        for s in range(0, B, mb):
+            e = s + mb
+            img = None if image_batch is None else {
+                "images": image_batch["images"][s:e],
+                "image_input_idx": image_batch["image_input_idx"][s:e],
+                "image_masks": image_batch["image_masks"][s:e],
+            }
+            with torch.no_grad(), forcer.force(full[:, s:e].contiguous()):
+                lp, _ = self._get_per_token_logps_and_entropies(
+                    self.model, input_ids[s:e], attention_mask[s:e], logits_to_keep,
+                    compute_entropy=False, image_batch=img,
+                )
+            out.append(lp)
+        return torch.cat(out, dim=0)
+
+    def _log_route_effect(
+        self, delta, param_effect, ratio, advantages, completion_mask, churn_mean,
+        rewards=None,
+    ):
+        """Per-completion-token route-effect rows to ./route_effect.csv plus step
+        aggregates to self._metrics. delta_t>0 means the current route raises the
+        token's likelihood vs the old route; misalign = max(0, -A*delta) and the
+        {A<0, delta>0} quadrant are the hypothesised collapse precursors (a route
+        shift that makes a token on a bad trajectory more likely). `rewards` is
+        the per-row raw reward (B,), logged so reward-collapse can be defined
+        directly from this file (advantage is group-centred, so its mean is ~0)."""
+        mask = completion_mask.bool()
+        if not mask.any():
+            return
+        b, c = completion_mask.shape
+        device = completion_mask.device
+        adv_tok = advantages.unsqueeze(1).expand(b, c)
+        a_delta = adv_tok * delta
+        misalign = torch.clamp(-a_delta, min=0.0)
+        bad_quad = (adv_tok < 0) & (delta > 0)
+        if rewards is None:
+            rewards = torch.full((b,), float("nan"), device=device)
+        rew_tok = rewards.unsqueeze(1).expand(b, c)
+
+        md = delta[mask]
+        self._metrics["route_effect/reward_mean"].append(rewards.float().mean().item())
+        self._metrics["route_effect/delta_mean"].append(md.mean().item())
+        self._metrics["route_effect/delta_abs_mean"].append(md.abs().mean().item())
+        self._metrics["route_effect/misalign_mean"].append(misalign[mask].mean().item())
+        self._metrics["route_effect/bad_quadrant_frac"].append(
+            (bad_quad & mask).sum().float().div(mask.sum().clamp_min(1)).item()
+        )
+        self._metrics["route_effect/bad_quadrant_misalign"].append(
+            (misalign * bad_quad.float())[mask].mean().item()
+        )
+
+        if churn_mean is None:
+            churn_mean = torch.full((b, c), float("nan"), device=device)
+        pe = param_effect if param_effect is not None else torch.full((b, c), float("nan"), device=device)
+        rows = torch.arange(b, device=device).unsqueeze(1).expand(b, c)
+        poss = torch.arange(c, device=device).unsqueeze(0).expand(b, c)
+
+        def sel(t):
+            return t[mask].reshape(-1).tolist()
+
+        cols = (
+            sel(rows), sel(poss), sel(ratio), sel(adv_tok), sel(churn_mean),
+            sel(delta), sel(pe), sel(a_delta), sel(misalign), sel(rew_tok),
+        )
+        file_exists = os.path.exists("./route_effect.csv")
+        with open("./route_effect.csv", "a", encoding="utf-8") as f:
+            if not file_exists:
+                f.write(
+                    "step,row,token_pos,ratio,advantage,churn_mean,"
+                    "delta,param_effect,a_delta,misalign,reward\n"
+                )
+            step = self._step
+            for ro, po, ri, ai, ci, di, pei, adi, mi, rwi in zip(*cols):
+                f.write(
+                    f"{step},{int(ro)},{int(po)},{ri},{ai},{ci},{di},{pei},{adi},{mi},{rwi}\n"
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -1598,6 +1956,20 @@ class MolmoGRPOPipeline:
         grpo_config.delta = tc.delta
         grpo_config.top_p = tc.top_p
         grpo_config.track_route_churn = self.model_config.track_route_churn
+        # Router architecture + auxiliary-loss knobs (read by the trainer).
+        grpo_config.moe_variant = self.model_config.moe_variant
+        grpo_config.measure_route_effect = self.model_config.measure_route_effect
+        grpo_config.router_entropy_coef = tc.router_entropy_coef
+        grpo_config.router_stability_coef = tc.router_stability_coef
+        grpo_config.router_margin_coef = tc.router_margin_coef
+        grpo_config.router_margin_target = tc.router_margin_target
+        grpo_config.compute_penalty_coef = tc.compute_penalty_coef
+        grpo_config.ae_recon_coef = tc.ae_recon_coef
+        grpo_config.router_aux_coef = tc.router_aux_coef
+        grpo_config.logps_micro_batch_size = tc.logps_micro_batch_size
+        grpo_config.route_trust_region = tc.route_trust_region
+        grpo_config.rtr_c_plus = tc.rtr_c_plus
+        grpo_config.rtr_c_minus = tc.rtr_c_minus
 
         trainer = MolmoGRPOTrainer(
             model=model,
@@ -1624,6 +1996,8 @@ class MolmoGRPOPipeline:
                 router_probe.remove()
             if getattr(trainer, "_churn", None) is not None:
                 trainer._churn.remove()
+            if getattr(trainer, "_reg", None) is not None:
+                trainer._reg.remove()
 
 
 def main() -> None:
